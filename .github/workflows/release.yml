@@ -2,24 +2,52 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing release tag to build & publish (e.g. v0.1.0)"
-        required: true
+      channel:
+        description: "Release channel to publish (dev or stable tag)"
+        required: false
+        default: "dev"
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  meta:
+    name: Resolve release channel
+    runs-on: ubuntu-24.04
+    outputs:
+      channel: ${{ steps.resolve.outputs.channel }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - id: resolve
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ inputs.channel }}" == v* ]]; then
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ inputs.channel }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            echo "tag=dev" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.asset }})
+    needs: meta
     strategy:
       fail-fast: false
       matrix:
@@ -31,8 +59,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install FUSE3 and GPUI Linux headers
         run: |
@@ -72,8 +98,8 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   publish:
-    name: Publish GitHub Release
-    needs: build
+    name: Publish (${{ needs.meta.outputs.channel }})
+    needs: [meta, build]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -87,11 +113,84 @@ jobs:
           sha256sum oxdrive-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Publish GitHub Release
+      - name: Publish stable release (v* tag)
+        if: needs.meta.outputs.channel == 'stable'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          prerelease: false
+          make_latest: true
           generate_release_notes: true
           files: |
             dist/oxdrive-*.tar.gz
             dist/SHA256SUMS
+
+      - name: Publish rolling dev pre-release (main)
+        if: needs.meta.outputs.channel == 'dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY}"
+          short_sha="${GITHUB_SHA:0:7}"
+          staging="dev-staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          files=(dist/oxdrive-*.tar.gz dist/SHA256SUMS)
+
+          notes="$(mktemp)"
+          cat > "$notes" <<EOF
+          Rolling development pre-release built from \`main\` commit \`${GITHUB_SHA}\`.
+
+          Install or update to the dev channel:
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${repo}/main/install.sh | sh -s -- --dev
+          \`\`\`
+          EOF
+
+          # Clean up any abandoned staging drafts from cancelled/failed earlier runs.
+          while IFS=$'\t' read -r id draft tag; do
+            if [ "${draft}" = "true" ] && [[ "${tag}" == dev-staging-* ]]; then
+              gh api --method DELETE "repos/${repo}/releases/${id}"
+            fi
+          done < <(gh api --paginate "repos/${repo}/releases?per_page=100" \
+            --jq '.[] | [.id, .draft, .tag_name] | @tsv')
+
+          # Stage all assets into an invisible draft first so `dev` is never half-uploaded.
+          gh release create "${staging}" --repo "${repo}" --draft --prerelease \
+            --target "${GITHUB_SHA}" \
+            --title "oxdrive dev (${short_sha})" \
+            --notes-file "${notes}" \
+            "${files[@]}"
+
+          staged_id="$(gh api --paginate "repos/${repo}/releases?per_page=100" \
+            --jq ".[] | select(.draft and .tag_name == \"${staging}\") | .id" | head -n 1)"
+          if [[ ! "${staged_id}" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not locate staged draft release ${staging}"
+            exit 1
+          fi
+
+          # Remove previous `dev` release and tag, then promote staged draft atomically.
+          old_dev_id="$(gh api "repos/${repo}/releases/tags/dev" --jq '.id' 2>/dev/null || true)"
+          if [[ "${old_dev_id}" =~ ^[0-9]+$ ]]; then
+            gh api --method DELETE "repos/${repo}/releases/${old_dev_id}"
+          fi
+          if [ -n "$(gh api "repos/${repo}/git/matching-refs/tags/dev" \
+            --jq '.[] | select(.ref == "refs/tags/dev") | .ref')" ]; then
+            gh api --method DELETE "repos/${repo}/git/refs/tags/dev"
+          fi
+
+          gh api --method PATCH "repos/${repo}/releases/${staged_id}" \
+            -f tag_name=dev \
+            -f target_commitish="${GITHUB_SHA}" \
+            -F draft=false \
+            -F prerelease=true \
+            -f make_latest=false > /dev/null
+
+          # Verify the published dev release matches this commit and asset count.
+          published="$(gh api "repos/${repo}/releases/tags/dev" \
+            --jq '[.draft, .prerelease, (.assets | length)] | @tsv')"
+          expected="$(printf 'false\ttrue\t%s' "${#files[@]}")"
+          if [ "${published}" != "${expected}" ]; then
+            echo "::error::unexpected dev release state: ${published} (expected ${expected})"
+            exit 1
+          fi
+          echo "Published rolling dev release at ${GITHUB_SHA}"

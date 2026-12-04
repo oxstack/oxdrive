@@ -2,17 +2,21 @@
 # Install OXDrive (CLI, FUSE3 daemon, and native GPUI desktop app) on Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/oxstack/oxdrive/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/oxstack/oxdrive/main/install.sh | sh -s -- --dev
 #   curl -fsSL https://raw.githubusercontent.com/oxstack/oxdrive/main/install.sh | sh -s -- --enable-service
 #
-# Options:
+# Options (flags win over environment variables):
+#   --stable                 Install the latest stable v* release (default)
+#   --dev                    Install the rolling dev pre-release built from main
 #   --enable-service         Install and start the systemd --user background daemon
-#   --version TAG            Install a specific release tag (default: latest)
+#   --version TAG            Install a specific release tag (e.g. v0.1.0)
 #   --from-source            Build and install from a local git checkout with cargo
 #   --help                   Show this help
 #
 # Environment:
-#   OXDRIVE_INSTALL_DIR=DIR  Install directory for binaries (default: $HOME/.local/bin)
-#   OXDRIVE_BASE_URL=URL     Override release download base URL (for testing)
+#   OXDRIVE_CHANNEL=stable|dev  Same as --stable / --dev
+#   OXDRIVE_INSTALL_DIR=DIR     Install directory for binaries (default: $HOME/.local/bin)
+#   OXDRIVE_BASE_URL=URL        Override release download base URL (for testing)
 #
 # Wrapped in main() and called on the last line so a truncated download never
 # executes a partial script.
@@ -61,14 +65,17 @@ usage() {
     cat <<'EOF'
 Install OXDrive on Linux (x86_64 or ARM64).
 
-Usage: install.sh [--enable-service] [--version TAG] [--from-source]
+Usage: install.sh [--stable|--dev] [--enable-service] [--version TAG] [--from-source]
 
+  --stable          Install the latest stable v* release (default)
+  --dev             Install the rolling dev pre-release built from main
   --enable-service  Install and start the systemd --user background daemon
-  --version TAG     Install a specific GitHub Release tag (default: latest)
+  --version TAG     Install a specific GitHub Release tag (e.g. v0.1.0)
   --from-source     Build locally with cargo instead of downloading a release
 
 Environment:
-  OXDRIVE_INSTALL_DIR=DIR  Install directory (default: $HOME/.local/bin)
+  OXDRIVE_CHANNEL=stable|dev  Same as --stable / --dev
+  OXDRIVE_INSTALL_DIR=DIR     Install directory (default: $HOME/.local/bin)
 EOF
 }
 
@@ -179,7 +186,8 @@ install_from_source() {
 
 install_from_release() {
     bin_dir="$1"
-    tag="$2"
+    channel="$2"
+    tag="$3"
 
     detect_asset
     pick_tools
@@ -188,6 +196,8 @@ install_from_release() {
         base_url="${OXDRIVE_BASE_URL%/}"
     elif [ -n "$tag" ]; then
         base_url="https://github.com/${REPOSITORY}/releases/download/${tag}"
+    elif [ "$channel" = "dev" ]; then
+        base_url="https://github.com/${REPOSITORY}/releases/download/dev"
     else
         base_url="https://github.com/${REPOSITORY}/releases/latest/download"
     fi
@@ -224,10 +234,13 @@ main() {
 
     enable_service=0
     from_source=0
+    channel="${OXDRIVE_CHANNEL:-stable}"
     version=""
 
     while [ "$#" -gt 0 ]; do
         case "$1" in
+            --stable) channel="stable" ;;
+            --dev) channel="dev" ;;
             --enable-service) enable_service=1 ;;
             --from-source) from_source=1 ;;
             --version)
@@ -246,12 +259,17 @@ main() {
         shift
     done
 
+    case "$channel" in
+        stable | dev) ;;
+        *) die "unknown channel '${channel}' (expected 'stable' or 'dev')" ;;
+    esac
+
     bin_dir="${OXDRIVE_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
 
     if [ "$from_source" -eq 1 ]; then
         install_from_source "$bin_dir"
     else
-        install_from_release "$bin_dir" "$version"
+        install_from_release "$bin_dir" "$channel" "$version"
     fi
 
     if [ "$enable_service" -eq 1 ]; then
