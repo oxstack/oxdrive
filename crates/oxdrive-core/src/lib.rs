@@ -1,5 +1,8 @@
 pub mod auth;
+pub mod blob;
 pub mod config;
+pub mod db;
+pub mod drive;
 pub mod error;
 pub mod model;
 pub mod protocol;
