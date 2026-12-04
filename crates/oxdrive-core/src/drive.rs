@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, LOCATION};
@@ -6,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{CoreError, Result};
-use crate::model::Capabilities;
+use crate::model::{Capabilities, ContentVersion};
 
 pub const GOOGLE_DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 pub const GOOGLE_DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
 
-const FILE_FIELDS: &str = "id,name,mimeType,parents,driveId,size,md5Checksum,version,headRevisionId,webViewLink,trashed,modifiedTime,capabilities(canDownload,canEdit,canRename,canTrash,canAddChildren),shortcutDetails(targetId,targetMimeType,targetResourceKey)";
+const FILE_FIELDS: &str = "id,name,mimeType,parents,driveId,size,md5Checksum,sha256Checksum,version,headRevisionId,webViewLink,trashed,modifiedTime,capabilities(canDownload,canEdit,canRename,canTrash,canAddChildren),shortcutDetails(targetId,targetMimeType,targetResourceKey)";
 
 #[derive(Debug, Clone)]
 pub struct DriveClient {
@@ -104,6 +105,8 @@ pub struct DriveFile {
     #[serde(default)]
     pub md5_checksum: Option<String>,
     #[serde(default)]
+    pub sha256_checksum: Option<String>,
+    #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
     pub head_revision_id: Option<String>,
@@ -127,6 +130,39 @@ impl DriveFile {
     pub fn parsed_version(&self) -> Option<i64> {
         self.version.as_deref().and_then(|v| v.parse::<i64>().ok())
     }
+
+    pub fn content_version(&self) -> ContentVersion {
+        ContentVersion {
+            head_revision_id: self.head_revision_id.clone(),
+            checksum: self
+                .sha256_checksum
+                .clone()
+                .or_else(|| self.md5_checksum.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveRevision {
+    pub id: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub modified_time: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub md5_checksum: Option<String>,
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionListResponse {
+    #[serde(default)]
+    pub revisions: Vec<DriveRevision>,
+    #[serde(default)]
+    pub next_page_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +280,49 @@ pub enum UploadOutcome {
     PreconditionFailed { status: u16, body: String },
 }
 
+/// Abstract Google Drive v3 API boundary.
+/// All sync logic talks exclusively to `DriveApi` so tests can run against
+/// the deterministic in-memory `FakeDrive` simulator with fault injection.
+#[async_trait]
+pub trait DriveApi: Send + Sync {
+    async fn about(&self) -> Result<AboutResponse>;
+    async fn list_files(&self, params: &ListFilesParams) -> Result<FileListResponse>;
+    async fn get_file(&self, file_id: &str) -> Result<FileWithEtag>;
+    async fn download_file(&self, file_id: &str) -> Result<Bytes>;
+    async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse>;
+    async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse>;
+    async fn list_shared_drives(&self, page_token: Option<&str>) -> Result<DriveListResponse>;
+    async fn get_start_page_token(&self, drive_id: Option<&str>) -> Result<String>;
+    async fn list_changes(
+        &self,
+        page_token: &str,
+        drive_id: Option<&str>,
+    ) -> Result<ChangeListResponse>;
+    async fn create_file_resumable(
+        &self,
+        metadata: &CreateFileMetadata,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Result<FileWithEtag>;
+    async fn initiate_update_resumable(
+        &self,
+        file_id: &str,
+        metadata: &UpdateFileMetadata,
+        content_type: &str,
+        content_len: usize,
+        if_match: Option<&str>,
+    ) -> Result<Result<String>>;
+    async fn commit_resumable_upload(
+        &self,
+        session_uri: &str,
+        content_type: &str,
+        payload: Vec<u8>,
+        if_match: Option<&str>,
+    ) -> Result<UploadOutcome>;
+    async fn trash_file(&self, file_id: &str) -> Result<FileWithEtag>;
+    async fn delete_file_permanent(&self, file_id: &str) -> Result<()>;
+}
+
 impl DriveClient {
     pub fn new(access_token: impl Into<String>) -> Self {
         Self::with_bases(
@@ -272,8 +351,10 @@ impl DriveClient {
 
     pub async fn about(&self) -> Result<AboutResponse> {
         let mut url = Url::parse(&format!("{}/about", self.api_base))?;
-        url.query_pairs_mut()
-            .append_pair("fields", "user(displayName,emailAddress,permissionId),storageQuota");
+        url.query_pairs_mut().append_pair(
+            "fields",
+            "user(displayName,emailAddress,permissionId),storageQuota",
+        );
         let resp = self
             .http
             .get(url)
@@ -355,6 +436,22 @@ impl DriveClient {
             });
         }
         Ok(resp.bytes().await?)
+    }
+
+    pub async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse> {
+        let mut url = Url::parse(&format!("{}/files/{file_id}/revisions", self.api_base))?;
+        url.query_pairs_mut().append_pair(
+            "fields",
+            "nextPageToken,revisions(id,mimeType,modifiedTime,md5Checksum,size)",
+        );
+
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        parse_json_response(resp).await
     }
 
     pub async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse> {
@@ -574,7 +671,8 @@ impl DriveClient {
     /// Permanent delete (intended only for cleaning up Phase 0 probe artifacts).
     pub async fn delete_file_permanent(&self, file_id: &str) -> Result<()> {
         let mut url = Url::parse(&format!("{}/files/{file_id}", self.api_base))?;
-        url.query_pairs_mut().append_pair("supportsAllDrives", "true");
+        url.query_pairs_mut()
+            .append_pair("supportsAllDrives", "true");
         let resp = self
             .http
             .delete(url)
@@ -590,6 +688,90 @@ impl DriveClient {
             });
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl DriveApi for DriveClient {
+    async fn about(&self) -> Result<AboutResponse> {
+        self.about().await
+    }
+
+    async fn list_files(&self, params: &ListFilesParams) -> Result<FileListResponse> {
+        self.list_files(params).await
+    }
+
+    async fn get_file(&self, file_id: &str) -> Result<FileWithEtag> {
+        self.get_file(file_id).await
+    }
+
+    async fn download_file(&self, file_id: &str) -> Result<Bytes> {
+        self.download_file(file_id).await
+    }
+
+    async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse> {
+        self.list_revisions(file_id).await
+    }
+
+    async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse> {
+        self.generate_ids(count).await
+    }
+
+    async fn list_shared_drives(&self, page_token: Option<&str>) -> Result<DriveListResponse> {
+        self.list_shared_drives(page_token).await
+    }
+
+    async fn get_start_page_token(&self, drive_id: Option<&str>) -> Result<String> {
+        self.get_start_page_token(drive_id).await
+    }
+
+    async fn list_changes(
+        &self,
+        page_token: &str,
+        drive_id: Option<&str>,
+    ) -> Result<ChangeListResponse> {
+        self.list_changes(page_token, drive_id).await
+    }
+
+    async fn create_file_resumable(
+        &self,
+        metadata: &CreateFileMetadata,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Result<FileWithEtag> {
+        self.create_file_resumable(metadata, content_type, payload)
+            .await
+    }
+
+    async fn initiate_update_resumable(
+        &self,
+        file_id: &str,
+        metadata: &UpdateFileMetadata,
+        content_type: &str,
+        content_len: usize,
+        if_match: Option<&str>,
+    ) -> Result<Result<String>> {
+        self.initiate_update_resumable(file_id, metadata, content_type, content_len, if_match)
+            .await
+    }
+
+    async fn commit_resumable_upload(
+        &self,
+        session_uri: &str,
+        content_type: &str,
+        payload: Vec<u8>,
+        if_match: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        self.commit_resumable_upload(session_uri, content_type, payload, if_match)
+            .await
+    }
+
+    async fn trash_file(&self, file_id: &str) -> Result<FileWithEtag> {
+        self.trash_file(file_id).await
+    }
+
+    async fn delete_file_permanent(&self, file_id: &str) -> Result<()> {
+        self.delete_file_permanent(file_id).await
     }
 }
 

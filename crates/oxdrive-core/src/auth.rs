@@ -99,7 +99,13 @@ impl FileTokenStore {
     fn path_for(&self, account: &str) -> PathBuf {
         let safe: String = account
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.dir.join(format!("token-{safe}.json"))
     }
@@ -333,7 +339,12 @@ impl OAuthClient {
             form.push(("client_secret", secret));
         }
 
-        let resp = self.http.post(&self.token_endpoint).form(&form).send().await?;
+        let resp = self
+            .http
+            .post(&self.token_endpoint)
+            .form(&form)
+            .send()
+            .await?;
         parse_token_response(resp, None).await
     }
 
@@ -348,7 +359,12 @@ impl OAuthClient {
         }
 
         debug!("refreshing Google OAuth access token");
-        let resp = self.http.post(&self.token_endpoint).form(&form).send().await?;
+        let resp = self
+            .http
+            .post(&self.token_endpoint)
+            .form(&form)
+            .send()
+            .await?;
         parse_token_response(resp, Some(refresh_token.to_string())).await
     }
 
@@ -384,6 +400,15 @@ async fn parse_token_response(
     let status = resp.status();
     let body = resp.text().await?;
     if !status.is_success() {
+        if existing_refresh_token.is_some() && body.contains("invalid_grant") {
+            return Err(CoreError::Auth(format!(
+                "token refresh failed with invalid_grant ({status}). \
+                 If your Google Cloud OAuth consent screen is in 'Testing' status, \
+                 Google expires refresh tokens after 7 days. Switch the consent screen to \
+                 Workspace 'Internal' or publish External to 'In production', then re-run \
+                 `oxdrive auth login`. Raw response: {body}"
+            )));
+        }
         return Err(CoreError::Auth(format!(
             "token endpoint returned {status}: {body}"
         )));

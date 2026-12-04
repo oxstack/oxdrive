@@ -1,9 +1,35 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("incompatible ipc protocol version: client={client}, daemon={daemon}")]
+    IncompatibleVersion { client: u32, daemon: u32 },
+}
+
+/// Every IPC connection opens with a `Hello` handshake before sending requests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "frame", content = "payload", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Hello { protocol_version: u32 },
+    Request(IpcRequest),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "frame", content = "payload", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Welcome { protocol_version: u32 },
+    Response(IpcResponse),
+    DurableEvent(DurableEvent),
+    EphemeralEvent(EphemeralEvent),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
@@ -14,7 +40,7 @@ pub enum IpcRequest {
     SyncNow { wait: bool },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
     Pong { protocol_version: u32 },
@@ -23,7 +49,7 @@ pub enum IpcResponse {
     Error { code: String, message: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonStatus {
     pub protocol_version: u32,
     pub account_email: Option<String>,
@@ -46,18 +72,111 @@ pub enum SyncState {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IpcEvent {
-    pub seq: i64,
-    pub timestamp: DateTime<Utc>,
-    pub kind: IpcEventKind,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Upload,
+    Download,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyState {
+    Pinned,
+    OnlineOnly,
+    Excluded,
+}
+
+/// Durable events backed by `local_changes.seq` and resumable via `after_seq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DurableEvent {
+    pub seq: i64,
+    pub timestamp: DateTime<Utc>,
+    pub kind: DurableEventKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum IpcEventKind {
-    SyncStateChanged { state: SyncState },
-    TransferProgress { item_id: String, direction: String, bytes: u64, total: Option<u64> },
-    ConflictDetected { item_id: String, path: String, reason: String },
-    PolicyChanged { item_id: String, policy: String },
+pub enum DurableEventKind {
+    SyncStateChanged {
+        state: SyncState,
+    },
+    ConflictDetected {
+        item_id: i64,
+        path: String,
+        reason: String,
+    },
+    PolicyChanged {
+        item_id: i64,
+        policy: PolicyState,
+    },
+}
+
+/// Ephemeral events (no `seq`, never written to SQLite, dropped for disconnected clients).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EphemeralEvent {
+    TransferProgress {
+        item_id: i64,
+        direction: TransferDirection,
+        bytes: u64,
+        total: Option<u64>,
+    },
+}
+
+/// Encodes any IPC frame as a single newline-delimited JSON line.
+pub fn encode_ndjson<T: Serialize>(frame: &T) -> Result<String, IpcError> {
+    let mut line = serde_json::to_string(frame)?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Decodes a single newline-delimited JSON line.
+pub fn decode_ndjson<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T, IpcError> {
+    Ok(serde_json::from_str(line.trim_end_matches(['\r', '\n']))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_round_trips_hello_and_events() {
+        let hello = ClientFrame::Hello {
+            protocol_version: IPC_PROTOCOL_VERSION,
+        };
+        let encoded = encode_ndjson(&hello).unwrap();
+        assert!(encoded.ends_with('\n'));
+        assert_eq!(encoded.lines().count(), 1);
+        let decoded: ClientFrame = decode_ndjson(&encoded).unwrap();
+        assert_eq!(decoded, hello);
+
+        let req = ClientFrame::Request(IpcRequest::Pin {
+            path: "/Docs".into(),
+            recursive: true,
+        });
+        let r_dec: ClientFrame = decode_ndjson(&encode_ndjson(&req).unwrap()).unwrap();
+        assert_eq!(r_dec, req);
+
+        let durable = ServerFrame::DurableEvent(DurableEvent {
+            seq: 7,
+            timestamp: Utc::now(),
+            kind: DurableEventKind::PolicyChanged {
+                item_id: 42,
+                policy: PolicyState::Pinned,
+            },
+        });
+        let d_dec: ServerFrame = decode_ndjson(&encode_ndjson(&durable).unwrap()).unwrap();
+        assert_eq!(d_dec, durable);
+
+        let progress = ServerFrame::EphemeralEvent(EphemeralEvent::TransferProgress {
+            item_id: 42,
+            direction: TransferDirection::Download,
+            bytes: 1024,
+            total: Some(4096),
+        });
+        let p_line = encode_ndjson(&progress).unwrap();
+        let p_dec: ServerFrame = decode_ndjson(&p_line).unwrap();
+        assert_eq!(p_dec, progress);
+    }
 }

@@ -1,0 +1,518 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+
+use crate::drive::{
+    AboutResponse, AboutUser, ChangeItem, ChangeListResponse, CreateFileMetadata, DriveApi,
+    DriveCapabilitiesDto, DriveFile, DriveListResponse, DriveRevision, FileListResponse,
+    FileWithEtag, GeneratedIdsResponse, ListFilesParams, RevisionListResponse, SharedDrive,
+    StorageQuota, UpdateFileMetadata, UploadOutcome,
+};
+use crate::error::{CoreError, Result};
+
+#[derive(Debug, Clone, Default)]
+pub struct FaultConfig {
+    /// Whether resumable upload commits enforce `If-Match` (Drive v3 defaults to no CAS).
+    pub enforce_if_match: bool,
+    /// Fail the next N download requests with HTTP 503.
+    pub fail_next_downloads: usize,
+    /// Fail the next N change list requests with HTTP 500.
+    pub fail_next_changes: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StoredEntry {
+    file: DriveFile,
+    etag: String,
+    body: Bytes,
+    revisions: Vec<(DriveRevision, Bytes)>,
+    shared_with_me: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSession {
+    file_id: String,
+    metadata: UpdateFileMetadata,
+}
+
+struct FakeDriveState {
+    email: String,
+    next_id: u64,
+    next_rev: u64,
+    next_session: u64,
+    files: BTreeMap<String, StoredEntry>,
+    shared_drives: Vec<SharedDrive>,
+    changes: Vec<ChangeItem>,
+    sessions: HashMap<String, PendingSession>,
+    faults: FaultConfig,
+}
+
+/// Deterministic, in-memory Google Drive v3 simulator implementing `DriveApi`.
+///
+/// Supports change feeds, revision history, checksums, Shared Drives, `sharedWithMe`,
+/// and configurable fault injection for Section 9 invariant testing.
+pub struct FakeDrive {
+    state: Mutex<FakeDriveState>,
+}
+
+impl FakeDrive {
+    pub fn new(email: impl Into<String>) -> Self {
+        Self {
+            state: Mutex::new(FakeDriveState {
+                email: email.into(),
+                next_id: 1,
+                next_rev: 1,
+                next_session: 1,
+                files: BTreeMap::new(),
+                shared_drives: Vec::new(),
+                changes: Vec::new(),
+                sessions: HashMap::new(),
+                faults: FaultConfig::default(),
+            }),
+        }
+    }
+
+    pub fn set_faults(&self, faults: FaultConfig) {
+        self.state.lock().unwrap().faults = faults;
+    }
+
+    pub fn add_shared_drive(&self, id: impl Into<String>, name: impl Into<String>) {
+        let mut s = self.state.lock().unwrap();
+        s.shared_drives.push(SharedDrive {
+            id: id.into(),
+            name: name.into(),
+            hidden: false,
+        });
+    }
+
+    /// Directly seeds or mutates a file on the simulated Drive (simulating another remote client).
+    pub fn seed_file(
+        &self,
+        id: Option<String>,
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        parents: Vec<String>,
+        body: impl Into<Bytes>,
+        shared_with_me: bool,
+    ) -> DriveFile {
+        let mut s = self.state.lock().unwrap();
+        let file_id = id.unwrap_or_else(|| {
+            let n = s.next_id;
+            s.next_id += 1;
+            format!("fake-file-{n}")
+        });
+        let rev_id = {
+            let r = s.next_rev;
+            s.next_rev += 1;
+            format!("rev-{r}")
+        };
+        let body = body.into();
+        let sha256 = hex::encode(Sha256::digest(&body));
+        let now = Utc::now();
+        let file = DriveFile {
+            id: file_id.clone(),
+            name: name.into(),
+            mime_type: mime_type.into(),
+            parents,
+            drive_id: None,
+            size: Some(body.len().to_string()),
+            md5_checksum: None,
+            sha256_checksum: Some(sha256),
+            version: Some("1".into()),
+            head_revision_id: Some(rev_id.clone()),
+            web_view_link: Some(format!("https://drive.google.com/file/d/{file_id}/view")),
+            trashed: false,
+            modified_time: Some(now),
+            capabilities: Some(DriveCapabilitiesDto {
+                can_download: true,
+                can_edit: !shared_with_me,
+                can_rename: !shared_with_me,
+                can_trash: !shared_with_me,
+                can_add_children: !shared_with_me,
+            }),
+            shortcut_details: None,
+        };
+        let rev = DriveRevision {
+            id: rev_id,
+            mime_type: Some(file.mime_type.clone()),
+            modified_time: Some(now),
+            md5_checksum: None,
+            size: file.size.clone(),
+        };
+        let etag = format!("\"{file_id}-v1\"");
+        s.files.insert(
+            file_id.clone(),
+            StoredEntry {
+                file: file.clone(),
+                etag,
+                body: body.clone(),
+                revisions: vec![(rev, body)],
+                shared_with_me,
+            },
+        );
+        s.changes.push(ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id),
+            drive_id: None,
+            removed: false,
+            file: Some(file.clone()),
+            drive: None,
+        });
+        file
+    }
+
+    /// Simulates a concurrent remote content update by another client.
+    pub fn remote_update_body(
+        &self,
+        file_id: &str,
+        new_body: impl Into<Bytes>,
+    ) -> Result<DriveFile> {
+        let mut s = self.state.lock().unwrap();
+        let rev_id = {
+            let r = s.next_rev;
+            s.next_rev += 1;
+            format!("rev-{r}")
+        };
+        let entry = s
+            .files
+            .get_mut(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        let new_body = new_body.into();
+        let sha256 = hex::encode(Sha256::digest(&new_body));
+        let next_ver = entry.file.parsed_version().unwrap_or(1) + 1;
+        let now = Utc::now();
+
+        entry.body = new_body.clone();
+        entry.file.size = Some(new_body.len().to_string());
+        entry.file.sha256_checksum = Some(sha256);
+        entry.file.version = Some(next_ver.to_string());
+        entry.file.head_revision_id = Some(rev_id.clone());
+        entry.file.modified_time = Some(now);
+        entry.etag = format!("\"{file_id}-v{next_ver}\"");
+        entry.revisions.push((
+            DriveRevision {
+                id: rev_id,
+                mime_type: Some(entry.file.mime_type.clone()),
+                modified_time: Some(now),
+                md5_checksum: None,
+                size: entry.file.size.clone(),
+            },
+            new_body,
+        ));
+        let updated = entry.file.clone();
+        s.changes.push(ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id.into()),
+            drive_id: updated.drive_id.clone(),
+            removed: false,
+            file: Some(updated.clone()),
+            drive: None,
+        });
+        Ok(updated)
+    }
+}
+
+#[async_trait]
+impl DriveApi for FakeDrive {
+    async fn about(&self) -> Result<AboutResponse> {
+        let s = self.state.lock().unwrap();
+        let usage: u64 = s.files.values().map(|e| e.body.len() as u64).sum();
+        Ok(AboutResponse {
+            user: AboutUser {
+                display_name: Some("Fake User".into()),
+                email_address: s.email.clone(),
+                permission_id: Some("fake-perm-1".into()),
+            },
+            storage_quota: Some(StorageQuota {
+                limit: Some((15 * 1024 * 1024 * 1024u64).to_string()),
+                usage: Some(usage.to_string()),
+                usage_in_drive: Some(usage.to_string()),
+                usage_in_drive_trash: Some("0".into()),
+            }),
+        })
+    }
+
+    async fn list_files(&self, params: &ListFilesParams) -> Result<FileListResponse> {
+        let s = self.state.lock().unwrap();
+        let want_shared = params
+            .query
+            .as_deref()
+            .is_some_and(|q| q.contains("sharedWithMe"));
+        let files: Vec<DriveFile> = s
+            .files
+            .values()
+            .filter(|e| !e.file.trashed)
+            .filter(|e| {
+                if want_shared {
+                    e.shared_with_me
+                } else {
+                    !e.shared_with_me
+                }
+            })
+            .map(|e| e.file.clone())
+            .collect();
+        Ok(FileListResponse {
+            files,
+            next_page_token: None,
+            incomplete_search: false,
+        })
+    }
+
+    async fn get_file(&self, file_id: &str) -> Result<FileWithEtag> {
+        let s = self.state.lock().unwrap();
+        let entry = s
+            .files
+            .get(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        Ok(FileWithEtag {
+            file: entry.file.clone(),
+            etag: Some(entry.etag.clone()),
+        })
+    }
+
+    async fn download_file(&self, file_id: &str) -> Result<Bytes> {
+        let mut s = self.state.lock().unwrap();
+        if s.faults.fail_next_downloads > 0 {
+            s.faults.fail_next_downloads -= 1;
+            return Err(CoreError::DriveApi {
+                status: 503,
+                message: "injected download fault".into(),
+            });
+        }
+        let entry = s
+            .files
+            .get(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        Ok(entry.body.clone())
+    }
+
+    async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse> {
+        let s = self.state.lock().unwrap();
+        let entry = s
+            .files
+            .get(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        Ok(RevisionListResponse {
+            revisions: entry.revisions.iter().map(|(r, _)| r.clone()).collect(),
+            next_page_token: None,
+        })
+    }
+
+    async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse> {
+        let mut s = self.state.lock().unwrap();
+        let mut ids = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let n = s.next_id;
+            s.next_id += 1;
+            ids.push(format!("fake-gen-{n}"));
+        }
+        Ok(GeneratedIdsResponse {
+            ids,
+            space: Some("drive".into()),
+        })
+    }
+
+    async fn list_shared_drives(&self, _page_token: Option<&str>) -> Result<DriveListResponse> {
+        let s = self.state.lock().unwrap();
+        Ok(DriveListResponse {
+            drives: s.shared_drives.clone(),
+            next_page_token: None,
+        })
+    }
+
+    async fn get_start_page_token(&self, _drive_id: Option<&str>) -> Result<String> {
+        let s = self.state.lock().unwrap();
+        Ok((s.changes.len() + 1).to_string())
+    }
+
+    async fn list_changes(
+        &self,
+        page_token: &str,
+        _drive_id: Option<&str>,
+    ) -> Result<ChangeListResponse> {
+        let mut s = self.state.lock().unwrap();
+        if s.faults.fail_next_changes > 0 {
+            s.faults.fail_next_changes -= 1;
+            return Err(CoreError::DriveApi {
+                status: 500,
+                message: "injected changes poll fault".into(),
+            });
+        }
+        let start_idx = page_token.parse::<usize>().unwrap_or(1).saturating_sub(1);
+        let changes = if start_idx < s.changes.len() {
+            s.changes[start_idx..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let new_start = (s.changes.len() + 1).to_string();
+        Ok(ChangeListResponse {
+            changes,
+            next_page_token: None,
+            new_start_page_token: Some(new_start),
+        })
+    }
+
+    async fn create_file_resumable(
+        &self,
+        metadata: &CreateFileMetadata,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Result<FileWithEtag> {
+        let mime = metadata
+            .mime_type
+            .clone()
+            .unwrap_or_else(|| content_type.to_string());
+        let file = self.seed_file(
+            metadata.id.clone(),
+            metadata.name.clone(),
+            mime,
+            metadata.parents.clone(),
+            Bytes::from(payload),
+            false,
+        );
+        self.get_file(&file.id).await
+    }
+
+    async fn initiate_update_resumable(
+        &self,
+        file_id: &str,
+        metadata: &UpdateFileMetadata,
+        _content_type: &str,
+        _content_len: usize,
+        _if_match: Option<&str>,
+    ) -> Result<Result<String>> {
+        let mut s = self.state.lock().unwrap();
+        if !s.files.contains_key(file_id) {
+            return Err(CoreError::NotFound(file_id.into()));
+        }
+        let sid = s.next_session;
+        s.next_session += 1;
+        let uri = format!("fake://session/{sid}");
+        s.sessions.insert(
+            uri.clone(),
+            PendingSession {
+                file_id: file_id.to_string(),
+                metadata: metadata.clone(),
+            },
+        );
+        Ok(Ok(uri))
+    }
+
+    async fn commit_resumable_upload(
+        &self,
+        session_uri: &str,
+        _content_type: &str,
+        payload: Vec<u8>,
+        if_match: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        let mut s = self.state.lock().unwrap();
+        let session = s
+            .sessions
+            .remove(session_uri)
+            .ok_or_else(|| CoreError::NotFound(session_uri.into()))?;
+        let enforce = s.faults.enforce_if_match;
+
+        if enforce
+            && let Some(expected_etag) = if_match
+            && let Some(entry) = s.files.get(&session.file_id)
+            && entry.etag != expected_etag
+        {
+            return Ok(UploadOutcome::PreconditionFailed {
+                status: 412,
+                body: "etag mismatch".into(),
+            });
+        }
+
+        let rev_id = {
+            let r = s.next_rev;
+            s.next_rev += 1;
+            format!("rev-{r}")
+        };
+        let entry = s
+            .files
+            .get_mut(&session.file_id)
+            .ok_or_else(|| CoreError::NotFound(session.file_id.clone()))?;
+
+        let body = Bytes::from(payload);
+        let sha256 = hex::encode(Sha256::digest(&body));
+        let next_ver = entry.file.parsed_version().unwrap_or(1) + 1;
+        let now = Utc::now();
+
+        if let Some(name) = session.metadata.name {
+            entry.file.name = name;
+        }
+        if let Some(trashed) = session.metadata.trashed {
+            entry.file.trashed = trashed;
+        }
+        entry.body = body.clone();
+        entry.file.size = Some(body.len().to_string());
+        entry.file.sha256_checksum = Some(sha256);
+        entry.file.version = Some(next_ver.to_string());
+        entry.file.head_revision_id = Some(rev_id.clone());
+        entry.file.modified_time = Some(now);
+        entry.etag = format!("\"{}-v{next_ver}\"", session.file_id);
+        entry.revisions.push((
+            DriveRevision {
+                id: rev_id,
+                mime_type: Some(entry.file.mime_type.clone()),
+                modified_time: Some(now),
+                md5_checksum: None,
+                size: entry.file.size.clone(),
+            },
+            body,
+        ));
+        let committed = FileWithEtag {
+            file: entry.file.clone(),
+            etag: Some(entry.etag.clone()),
+        };
+        s.changes.push(ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(session.file_id),
+            drive_id: committed.file.drive_id.clone(),
+            removed: false,
+            file: Some(committed.file.clone()),
+            drive: None,
+        });
+        Ok(UploadOutcome::Committed(Box::new(committed)))
+    }
+
+    async fn trash_file(&self, file_id: &str) -> Result<FileWithEtag> {
+        let mut s = self.state.lock().unwrap();
+        let entry = s
+            .files
+            .get_mut(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        entry.file.trashed = true;
+        let res = FileWithEtag {
+            file: entry.file.clone(),
+            etag: Some(entry.etag.clone()),
+        };
+        s.changes.push(ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id.into()),
+            drive_id: res.file.drive_id.clone(),
+            removed: false,
+            file: Some(res.file.clone()),
+            drive: None,
+        });
+        Ok(res)
+    }
+
+    async fn delete_file_permanent(&self, file_id: &str) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.files.remove(file_id);
+        s.changes.push(ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id.into()),
+            drive_id: None,
+            removed: true,
+            file: None,
+            drive: None,
+        });
+        Ok(())
+    }
+}

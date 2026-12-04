@@ -4,7 +4,11 @@ use oxdrive_core::AppPaths;
 use tracing::info;
 
 #[derive(Debug, Parser)]
-#[command(name = "oxdrive-daemon", version, about = "Background daemon for oxdrive")]
+#[command(
+    name = "oxdrive-daemon",
+    version,
+    about = "Background daemon for oxdrive"
+)]
 struct Args {
     /// Print resolved paths and VFS backend then exit.
     #[arg(long)]

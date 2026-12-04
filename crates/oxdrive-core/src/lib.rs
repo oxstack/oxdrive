@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod drive;
 pub mod error;
+pub mod fake_drive;
 pub mod model;
 pub mod probe;
 pub mod protocol;

@@ -1,8 +1,10 @@
 //! Platform filesystem adapter (`oxdrive-vfs`).
 //!
-//! Phase 1 implements the Linux FUSE3 adapter (`fuser`) over `oxdrive-core::protocol::ReplicaStore`.
-//! On macOS, Phase 5 targets Apple's Replicated File Provider extension directly against `oxdrive-core`,
-//! with optional FUSE-T compatibility through this crate.
+//! Phase 0 includes `trace` (a logging passthrough FUSE3 filesystem on Linux) for recording
+//! real editor and file-manager op traces under `tests/traces/`.
+//! Phase 1 adds the read-only `oxdrive-core` FUSE3 adapter.
+
+pub mod trace;
 
 use thiserror::Error;
 
@@ -10,6 +12,8 @@ use thiserror::Error;
 pub enum VfsError {
     #[error("vfs not yet implemented for this phase")]
     Unimplemented,
+    #[error("vfs io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("core error: {0}")]
     Core(#[from] oxdrive_core::CoreError),
 }
@@ -21,7 +25,7 @@ pub fn backend_name() -> &'static str {
     }
     #[cfg(target_os = "macos")]
     {
-        "macos-fileprovider-or-fuset"
+        "macos-fuset-or-fileprovider"
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

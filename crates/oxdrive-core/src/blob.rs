@@ -86,7 +86,9 @@ mod tests {
         assert_eq!(blob.size, 13);
         assert_eq!(std::fs::read(&blob.path).unwrap(), b"hello oxdrive");
         assert_eq!(
-            std::fs::read_dir(tmp.path().join("staging")).unwrap().count(),
+            std::fs::read_dir(tmp.path().join("staging"))
+                .unwrap()
+                .count(),
             0
         );
     }

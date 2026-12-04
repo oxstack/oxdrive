@@ -1,26 +1,41 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-/// Stable local identity for an item (exists even before Google Drive assigns a remote ID).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct LocalItemId(pub Uuid);
+/// Stable local identity allocated by SQLite (`INTEGER PRIMARY KEY AUTOINCREMENT`, never reused).
+/// Doubles as the FUSE inode number and future macOS File Provider item identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LocalItemId(pub i64);
 
 impl LocalItemId {
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-}
+    pub const ROOT: Self = Self(1);
 
-impl Default for LocalItemId {
-    fn default() -> Self {
-        Self::new()
+    pub fn as_i64(self) -> i64 {
+        self.0
+    }
+
+    pub fn as_u64(self) -> u64 {
+        self.0 as u64
     }
 }
 
 impl std::fmt::Display for LocalItemId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// Opaque content identity used for conflict detection and cache matching.
+/// Never derived from Google Drive's `version` integer (which increments on metadata changes).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContentVersion {
+    pub head_revision_id: Option<String>,
+    /// Prefers `sha256Checksum`, falling back to `md5Checksum` when Drive omits SHA-256.
+    pub checksum: Option<String>,
+}
+
+impl ContentVersion {
+    pub fn is_empty(&self) -> bool {
+        self.head_revision_id.is_none() && self.checksum.is_none()
     }
 }
 
@@ -103,19 +118,34 @@ pub struct ItemRecord {
     pub local_id: LocalItemId,
     pub account_id: String,
     pub remote_file_id: Option<String>,
+    pub parent_remote_id: Option<String>,
     pub drive_id: Option<String>,
     pub kind: ItemKind,
     pub mime_type: String,
     pub raw_name: String,
     pub size: Option<u64>,
     pub md5_checksum: Option<String>,
-    pub remote_version: Option<i64>,
+    pub sha256_checksum: Option<String>,
     pub head_revision_id: Option<String>,
+    /// Diagnostic only; never decides a conflict.
+    pub remote_version: Option<i64>,
     pub web_view_link: Option<String>,
     pub trashed: bool,
     pub created_local_only: bool,
     pub capabilities: Capabilities,
     pub modified_time: Option<DateTime<Utc>>,
+}
+
+impl ItemRecord {
+    pub fn content_version(&self) -> ContentVersion {
+        ContentVersion {
+            head_revision_id: self.head_revision_id.clone(),
+            checksum: self
+                .sha256_checksum
+                .clone()
+                .or_else(|| self.md5_checksum.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

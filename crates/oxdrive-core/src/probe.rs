@@ -1,13 +1,11 @@
-use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::db::{ReplicaDb, ReplicaStats, ScopeCursor};
+use crate::db::{ReplicaDb, ReplicaStats};
 use crate::drive::{
-    CreateFileMetadata, DriveClient, ListFilesParams, UpdateFileMetadata, UploadOutcome,
+    CreateFileMetadata, DriveApi, ListFilesParams, UpdateFileMetadata, UploadOutcome,
 };
 use crate::error::Result;
-use crate::model::ScopeKind;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SmokeProbeReport {
@@ -19,10 +17,8 @@ pub struct SmokeProbeReport {
     pub shared_drives_discovered: usize,
     pub my_drive_sample_count: usize,
     pub shared_with_me_sample_count: usize,
+    pub db_schema_version: i64,
     pub db_accounts: i64,
-    pub db_scopes: i64,
-    pub db_items: i64,
-    pub db_latest_change_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,8 +30,11 @@ pub struct ConcurrencyProbeReport {
     pub initial_head_revision: Option<String>,
     pub concurrent_etag: Option<String>,
     pub concurrent_version: Option<i64>,
+    pub concurrent_head_revision: Option<String>,
     pub stale_session_init_rejected: bool,
     pub stale_commit_rejected_412: bool,
+    pub interleaved_revision_detected: bool,
+    pub revision_count_after_race: usize,
     pub final_version: Option<i64>,
     pub server_enforced_cas: bool,
     pub cleaned_up: bool,
@@ -43,9 +42,9 @@ pub struct ConcurrencyProbeReport {
 }
 
 /// Phase 0 smoke probe: verifies Drive v3 auth, `about.get`, `changes.getStartPageToken`,
-/// `drives.list`, `files.list` (My Drive + Shared with me), and seeds the all-scope SQLite replica.
+/// `drives.list`, `files.list` (My Drive + Shared with me), and records the account in SQLite.
 pub async fn run_smoke_probe(
-    client: &DriveClient,
+    client: &dyn DriveApi,
     db: &mut ReplicaDb,
     account_id: &str,
 ) -> Result<SmokeProbeReport> {
@@ -70,25 +69,7 @@ pub async fn run_smoke_probe(
         quota_usage,
     )?;
 
-    // Capture startPageToken BEFORE crawling so no delta is missed.
     let start_token = client.get_start_page_token(None).await?;
-
-    let my_drive_scope = format!("{account_id}:my_drive");
-    db.ensure_scope(
-        account_id,
-        &my_drive_scope,
-        ScopeKind::MyDrive,
-        None,
-        Some("My Drive"),
-    )?;
-    db.save_cursor(&ScopeCursor {
-        scope_key: my_drive_scope.clone(),
-        start_page_token: Some(start_token.clone()),
-        next_page_token: None,
-        bootstrap_state: "probe_sampled".into(),
-        last_synced_at: Some(Utc::now()),
-    })?;
-
     let my_drive_sample = client
         .list_files(&ListFilesParams {
             query: Some("trashed = false and 'me' in owners".into()),
@@ -96,38 +77,7 @@ pub async fn run_smoke_probe(
             ..Default::default()
         })
         .await?;
-    for file in &my_drive_sample.files {
-        db.upsert_remote_file(account_id, &my_drive_scope, file)?;
-    }
-
     let shared_drives = client.list_shared_drives(None).await?;
-    for sd in &shared_drives.drives {
-        let scope_key = format!("{account_id}:shared_drive:{}", sd.id);
-        db.ensure_scope(
-            account_id,
-            &scope_key,
-            ScopeKind::SharedDrive,
-            Some(&sd.id),
-            Some(&sd.name),
-        )?;
-        let sd_token = client.get_start_page_token(Some(&sd.id)).await?;
-        db.save_cursor(&ScopeCursor {
-            scope_key,
-            start_page_token: Some(sd_token),
-            next_page_token: None,
-            bootstrap_state: "discovered".into(),
-            last_synced_at: Some(Utc::now()),
-        })?;
-    }
-
-    let shared_with_me_scope = format!("{account_id}:shared_with_me");
-    db.ensure_scope(
-        account_id,
-        &shared_with_me_scope,
-        ScopeKind::SharedWithMe,
-        None,
-        Some("Shared with me"),
-    )?;
     let shared_with_me_sample = client
         .list_files(&ListFilesParams {
             query: Some("sharedWithMe and trashed = false".into()),
@@ -135,9 +85,6 @@ pub async fn run_smoke_probe(
             ..Default::default()
         })
         .await?;
-    for file in &shared_with_me_sample.files {
-        db.upsert_remote_file(account_id, &shared_with_me_scope, file)?;
-    }
 
     let stats: ReplicaStats = db.stats()?;
     Ok(SmokeProbeReport {
@@ -149,29 +96,28 @@ pub async fn run_smoke_probe(
         shared_drives_discovered: shared_drives.drives.len(),
         my_drive_sample_count: my_drive_sample.files.len(),
         shared_with_me_sample_count: shared_with_me_sample.files.len(),
+        db_schema_version: stats.schema_version,
         db_accounts: stats.accounts,
-        db_scopes: stats.scopes,
-        db_items: stats.items,
-        db_latest_change_seq: stats.latest_change_seq,
     })
 }
 
-/// Phase 0 concurrency probe:
+/// Phase 0/3 concurrency probe:
 /// 1. Pre-generates a Drive file ID (`files.generateIds`) and creates a temp probe file.
 /// 2. Initiates resumable update session A with `If-Match: <v1 etag>`.
 /// 3. Simulates Client B updating the file concurrently before session A commits.
-/// 4. Commits session A and observes whether Drive rejects with HTTP 412 or overwrites.
+/// 4. Commits session A and checks both HTTP 412 AND `revisions.list` for interleaved revisions.
 /// 5. Always cleans up the temporary probe file.
-pub async fn run_concurrency_probe(client: &DriveClient) -> Result<ConcurrencyProbeReport> {
+pub async fn run_concurrency_probe(client: &dyn DriveApi) -> Result<ConcurrencyProbeReport> {
     let generated = client.generate_ids(1).await?;
-    let pregenerated_id = generated
-        .ids
-        .into_iter()
-        .next()
-        .ok_or_else(|| crate::CoreError::DriveApi {
-            status: 200,
-            message: "files.generateIds returned empty list".into(),
-        })?;
+    let pregenerated_id =
+        generated
+            .ids
+            .into_iter()
+            .next()
+            .ok_or_else(|| crate::CoreError::DriveApi {
+                status: 200,
+                message: "files.generateIds returned empty list".into(),
+            })?;
 
     let probe_name = format!("oxdrive-phase0-probe-{}.txt", Uuid::new_v4());
     let created = client
@@ -193,7 +139,6 @@ pub async fn run_concurrency_probe(client: &DriveClient) -> Result<ConcurrencyPr
     let initial_version = created.file.parsed_version();
     let initial_head_revision = created.file.head_revision_id.clone();
 
-    // Client A opens a resumable update session against v1's ETag.
     let session_a_result = client
         .initiate_update_resumable(
             &file_id,
@@ -208,14 +153,15 @@ pub async fn run_concurrency_probe(client: &DriveClient) -> Result<ConcurrencyPr
     let mut stale_commit_rejected_412 = false;
     let mut concurrent_etag = None;
     let mut concurrent_version = None;
+    let mut concurrent_head_revision = None;
     let mut final_version = initial_version;
+    let mut client_a_revision = None;
 
     match session_a_result {
         Err(_) => {
             stale_session_init_rejected = true;
         }
         Ok(session_a_uri) => {
-            // Client B updates the file before Client A commits its bytes.
             if let Ok(session_b_uri) = client
                 .initiate_update_resumable(
                     &file_id,
@@ -236,10 +182,10 @@ pub async fn run_concurrency_probe(client: &DriveClient) -> Result<ConcurrencyPr
             {
                 concurrent_etag = b_committed.etag;
                 concurrent_version = b_committed.file.parsed_version();
+                concurrent_head_revision = b_committed.file.head_revision_id;
                 final_version = concurrent_version;
             }
 
-            // Now Client A attempts to commit with v1's stale ETag.
             match client
                 .commit_resumable_upload(
                     &session_a_uri,
@@ -254,10 +200,24 @@ pub async fn run_concurrency_probe(client: &DriveClient) -> Result<ConcurrencyPr
                 }
                 UploadOutcome::Committed(a_committed) => {
                     final_version = a_committed.file.parsed_version();
+                    client_a_revision = a_committed.file.head_revision_id;
                 }
             }
         }
     }
+
+    // Post-upload revision check per DESIGN.md Section 5.4:
+    // verify whether Client B's interleaved revision is recoverable in revision history.
+    let revisions = client
+        .list_revisions(&file_id)
+        .await
+        .map(|r| r.revisions)
+        .unwrap_or_default();
+    let revision_count_after_race = revisions.len();
+    let interleaved_revision_detected = match (&initial_head_revision, &client_a_revision) {
+        (Some(base), Some(ours)) => revisions.iter().any(|r| r.id != *base && r.id != *ours),
+        _ => false,
+    };
 
     let cleaned_up = match client.delete_file_permanent(&file_id).await {
         Ok(()) => true,
@@ -266,9 +226,11 @@ pub async fn run_concurrency_probe(client: &DriveClient) -> Result<ConcurrencyPr
 
     let server_enforced_cas = stale_commit_rejected_412;
     let recommendation = if server_enforced_cas {
-        "Drive rejected stale resumable commit with 412; safe to use ETag-guarded updates with conflict fallback.".into()
+        "Drive rejected stale resumable commit with 412; ETag guard can act as an optimisation alongside revision checks.".into()
+    } else if interleaved_revision_detected {
+        "Drive did NOT enforce If-Match, and revisions.list preserved the interleaved revision: use pre-upload headRevisionId check + post-upload revisions.list conflict-copy recovery (DESIGN.md Section 5.4).".into()
     } else {
-        "Drive did NOT enforce If-Match on resumable commit; default to pre-upload headRevisionId check + conservative conflict-copy uploads when concurrent edits are suspected.".into()
+        "Drive did NOT enforce If-Match; default to pre-upload headRevisionId check + conservative conflict-copy uploads.".into()
     };
 
     Ok(ConcurrencyProbeReport {
@@ -279,8 +241,11 @@ pub async fn run_concurrency_probe(client: &DriveClient) -> Result<ConcurrencyPr
         initial_head_revision,
         concurrent_etag,
         concurrent_version,
+        concurrent_head_revision,
         stale_session_init_rejected,
         stale_commit_rejected_412,
+        interleaved_revision_detected,
+        revision_count_after_race,
         final_version,
         server_enforced_cas,
         cleaned_up,

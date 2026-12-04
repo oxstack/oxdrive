@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oxdrive_core::auth::{DEFAULT_ACCOUNT_KEY, HybridTokenStore, OAuthClient, TokenStore};
@@ -8,7 +10,11 @@ use oxdrive_core::{AppPaths, Config, OAuthClientConfig};
 use oxdrive_ipc::IPC_PROTOCOL_VERSION;
 
 #[derive(Debug, Parser)]
-#[command(name = "oxdrive", version, about = "Dropbox-style hybrid Google Drive client")]
+#[command(
+    name = "oxdrive",
+    version,
+    about = "Dropbox-style hybrid Google Drive client"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -32,6 +38,15 @@ enum Command {
     Db {
         #[command(subcommand)]
         command: DbCommand,
+    },
+    /// Mount a Phase 0 FUSE3 logging passthrough to record editor/file-manager op traces.
+    Trace {
+        #[arg(long)]
+        backing: PathBuf,
+        #[arg(long)]
+        mount: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -112,6 +127,13 @@ async fn main() -> Result<()> {
         Command::Auth { command } => handle_auth(command, &paths).await?,
         Command::Probe { command } => handle_probe(command, &paths).await?,
         Command::Db { command } => handle_db(command, &paths)?,
+        Command::Trace {
+            backing,
+            mount,
+            out,
+        } => {
+            oxdrive_vfs::trace::run_passthrough_tracer(&backing, &mount, &out)?;
+        }
     }
     Ok(())
 }
@@ -132,7 +154,10 @@ async fn handle_auth(command: AuthCommand, paths: &AppPaths) -> Result<()> {
                 ..OAuthClientConfig::default()
             });
             cfg.save(&config_path)?;
-            println!("Saved OAuth client configuration to {}", config_path.display());
+            println!(
+                "Saved OAuth client configuration to {}",
+                config_path.display()
+            );
         }
         AuthCommand::Login {
             account,
@@ -207,8 +232,8 @@ async fn handle_probe(command: ProbeCommand, paths: &AppPaths) -> Result<()> {
                 println!("my_drive_sample:    {}", report.my_drive_sample_count);
                 println!("shared_with_me:     {}", report.shared_with_me_sample_count);
                 println!(
-                    "replica_db:         {} scopes, {} items, change_seq={}",
-                    report.db_scopes, report.db_items, report.db_latest_change_seq
+                    "replica_db:         schema v{}, {} account(s)",
+                    report.db_schema_version, report.db_accounts
                 );
             }
         }
@@ -218,10 +243,25 @@ async fn handle_probe(command: ProbeCommand, paths: &AppPaths) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("pregenerated_id:    {} (honored={})", report.pregenerated_id, report.pregenerated_id_honored);
-                println!("initial_etag:       {:?} (v={:?})", report.initial_etag, report.initial_version);
-                println!("concurrent_etag:    {:?} (v={:?})", report.concurrent_etag, report.concurrent_version);
+                println!(
+                    "pregenerated_id:    {} (honored={})",
+                    report.pregenerated_id, report.pregenerated_id_honored
+                );
+                println!(
+                    "initial_etag:       {:?} (v={:?}, rev={:?})",
+                    report.initial_etag, report.initial_version, report.initial_head_revision
+                );
+                println!(
+                    "concurrent_etag:    {:?} (v={:?}, rev={:?})",
+                    report.concurrent_etag,
+                    report.concurrent_version,
+                    report.concurrent_head_revision
+                );
                 println!("stale_commit_412:   {}", report.stale_commit_rejected_412);
+                println!(
+                    "interleaved_rev:    {} (total_revs={})",
+                    report.interleaved_revision_detected, report.revision_count_after_race
+                );
                 println!("server_enforced_cas:{}", report.server_enforced_cas);
                 println!("cleaned_up:         {}", report.cleaned_up);
                 println!("recommendation:     {}", report.recommendation);
@@ -237,13 +277,9 @@ fn handle_db(command: DbCommand, paths: &AppPaths) -> Result<()> {
         DbCommand::Stats => {
             let db = ReplicaDb::open(&paths.db_file())?;
             let stats = db.stats()?;
-            println!("db_path:            {}", paths.db_file().display());
-            println!("accounts:           {}", stats.accounts);
-            println!("scopes:             {}", stats.scopes);
-            println!("items:              {}", stats.items);
-            println!("blobs:              {}", stats.blobs);
-            println!("pending_operations: {}", stats.pending_operations);
-            println!("latest_change_seq:  {}", stats.latest_change_seq);
+            println!("db_path:        {}", paths.db_file().display());
+            println!("schema_version: {}", stats.schema_version);
+            println!("accounts:       {}", stats.accounts);
         }
     }
     Ok(())

@@ -86,10 +86,8 @@ pub struct OAuthClientConfig {
 }
 
 fn default_scopes() -> Vec<String> {
-    vec![
-        "https://www.googleapis.com/auth/drive".to_string(),
-        "https://www.googleapis.com/auth/userinfo.email".to_string(),
-    ]
+    // Email is retrieved from `about.get(fields=user)`; `userinfo.email` is unnecessary.
+    vec!["https://www.googleapis.com/auth/drive".to_string()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
