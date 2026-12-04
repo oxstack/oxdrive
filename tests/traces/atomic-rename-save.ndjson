@@ -1,0 +1,9 @@
+{"ts_ms":1796378110095,"pid":3230551,"comm":"mountpoint","op":"getattr","ino":1}
+{"ts_ms":1796378110111,"pid":3230555,"comm":"python3","op":"lookup","parent":1,"name":".report.txt.tmp"}
+{"ts_ms":1796378110112,"pid":3230555,"comm":"python3","op":"create","parent":1,"name":".report.txt.tmp","flags":131649}
+{"ts_ms":1796378110112,"pid":3230555,"comm":"python3","op":"write","ino":2,"offset":0,"size":12}
+{"ts_ms":1796378110112,"pid":3230555,"comm":"python3","op":"fsync","ino":2}
+{"ts_ms":1796378110112,"pid":3230555,"comm":"python3","op":"flush","ino":2}
+{"ts_ms":1796378110112,"pid":0,"comm":null,"op":"release","ino":2,"flags":131073}
+{"ts_ms":1796378110112,"pid":3230555,"comm":"python3","op":"lookup","parent":1,"name":"report.txt"}
+{"ts_ms":1796378110112,"pid":3230555,"comm":"python3","op":"rename","parent":1,"name":".report.txt.tmp","new_parent":1,"new_name":"report.txt","flags":0}

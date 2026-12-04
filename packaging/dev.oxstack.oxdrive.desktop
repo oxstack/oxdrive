@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=OXDrive
+GenericName=Google Drive Client
+Comment=Hybrid Google Drive desktop client in the OX Arcade design system
+Exec=oxdrive-ui
+Icon=dev.oxstack.oxdrive
+Terminal=false
+Categories=Utility;Network;FileTools;
+StartupWMClass=dev.oxstack.oxdrive
+Keywords=drive;google;sync;cloud;ox;oxdrive;

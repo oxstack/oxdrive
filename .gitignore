@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.env
+.env.*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+/scratch

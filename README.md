@@ -1,0 +1,55 @@
+# OXDrive
+
+**Early Alpha** — Local-first, Dropbox-style hybrid Google Drive filesystem & native desktop app for Linux (with macOS planned next).
+
+> **Early Alpha Disclaimer:** OXDrive is experimental early-alpha software under active development. It mounts your Google Drive as a **writable** local filesystem by default (pass `--read-only` to `oxdrive-daemon` if you want a read-only mount first). The software is provided **"as is"**, without warranty of any kind — OX Stack and its contributors take no responsibility for data loss, sync conflicts, or unintended edits. Always keep independent backups of important data and test on a non-critical folder or test account first.
+
+## Features
+
+- **Hybrid FUSE3 Mount (`~/GoogleDrive`):** Browse your entire Drive (`My Drive`, `Shared drives`, `Shared with me`, and Drive shortcuts) without downloading everything up front.
+- **Selective Offline Pins:** Pin folders to keep them permanently hydrated offline; unpinned files stay in a bounded LRU cache.
+- **Safe Local-First Sync:** Settle-window upload coalescing, resumable streaming uploads, revision-based conflict detection (creates non-destructive conflict copies), and strict OS keyring credential storage (no plaintext token fallback).
+- **Native GPUI Desktop App (`oxdrive-ui`):** Calm 2-pane workbench (auto-collapses to a compact quick deck on narrow windows) with live Omarchy theme syncing, Waybar/Omarchy bar JSON status (`oxdrive status --bar`), and built-in SHA-256 verified auto-updates (`oxdrive update`).
+
+## Quickstart (Linux)
+
+Requires Rust, `libfuse3`, `sqlite3`, and a running OS keyring daemon (`gnome-keyring` / Secret Service).
+
+```bash
+./install.sh
+```
+
+Configure your Google OAuth Desktop client and sign in:
+
+```bash
+oxdrive auth configure --client-id <YOUR_CLIENT_ID> --client-secret <YOUR_CLIENT_SECRET>
+oxdrive auth login
+oxdrive-ui
+```
+
+To mount read-only while testing:
+
+```bash
+oxdrive-daemon --read-only
+```
+
+## Updating
+
+OXDrive checks GitHub Releases (`oxstack/oxdrive`) automatically in `oxdrive-ui`, or you can update from the terminal:
+
+```bash
+oxdrive update --check
+oxdrive update
+```
+
+## Links & Legal
+
+- Website: [oxstack.eu/oxdrive](https://oxstack.eu/oxdrive)
+- Privacy Policy: [docs/privacy-policy.md](docs/privacy-policy.md) ([oxstack.eu/oxdrive/privacy](https://oxstack.eu/oxdrive/privacy))
+- Terms of Service: [docs/terms-of-service.md](docs/terms-of-service.md) ([oxstack.eu/oxdrive/terms](https://oxstack.eu/oxdrive/terms))
+- Architecture & Invariants: [DESIGN.md](DESIGN.md)
+- Support & Bug Reports: [GitHub Issues](https://github.com/oxstack/oxdrive/issues) · [oxstack.eu/ox/support](https://oxstack.eu/ox/support)
+
+## License
+
+Licensed under the [MIT License](LICENSE).

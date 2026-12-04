@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfuse3-dev libsqlite3-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libfontconfig1-dev libdbus-1-dev libxcb1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release -p oxdrive-cli -p oxdrive-daemon -p oxdrive-ui
+
+      - name: Package archive and SHA256SUMS
+        run: |
+          mkdir -p dist/stage
+          cp target/release/oxdrive dist/stage/
+          cp target/release/oxdrive-daemon dist/stage/
+          cp target/release/oxdrive-ui dist/stage/
+          tar -czf dist/oxdrive-linux-x86_64.tar.gz -C dist/stage oxdrive oxdrive-daemon oxdrive-ui
+          (cd dist && sha256sum oxdrive-linux-x86_64.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/oxdrive-linux-x86_64.tar.gz
+            dist/SHA256SUMS

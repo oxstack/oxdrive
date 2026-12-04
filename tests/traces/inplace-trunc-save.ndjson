@@ -1,0 +1,8 @@
+{"ts_ms":1796378110231,"pid":3230599,"comm":"mountpoint","op":"getattr","ino":1}
+{"ts_ms":1796378110244,"pid":3230600,"comm":"python3","op":"lookup","parent":1,"name":"report.txt"}
+{"ts_ms":1796378110244,"pid":3230600,"comm":"python3","op":"open","ino":2,"flags":131073}
+{"ts_ms":1796378110244,"pid":3230600,"comm":"python3","op":"setattr","ino":2,"size":0}
+{"ts_ms":1796378110244,"pid":3230600,"comm":"python3","op":"write","ino":2,"offset":0,"size":14}
+{"ts_ms":1796378110244,"pid":3230600,"comm":"python3","op":"fsync","ino":2}
+{"ts_ms":1796378110244,"pid":3230600,"comm":"python3","op":"flush","ino":2}
+{"ts_ms":1796378110244,"pid":0,"comm":null,"op":"release","ino":2,"flags":131073}
