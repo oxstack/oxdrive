@@ -38,10 +38,37 @@ pub enum ServerFrame {
 pub enum IpcRequest {
     Ping,
     Status,
-    SubscribeEvents { after_seq: Option<i64> },
-    Pin { path: String, recursive: bool },
-    Unpin { path: String, recursive: bool },
-    SyncNow { wait: bool },
+    SubscribeEvents {
+        after_seq: Option<i64>,
+    },
+    Pin {
+        path: String,
+        recursive: bool,
+        #[serde(default)]
+        wait: bool,
+    },
+    Unpin {
+        path: String,
+        #[serde(default)]
+        reclaim: bool,
+    },
+    ListPins,
+    EvictCache,
+    SyncNow {
+        wait: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinRuleInfo {
+    pub local_id: i64,
+    pub path: String,
+    pub policy: PolicyState,
+    pub recursive: bool,
+    pub total_files: u64,
+    pub hydrated_files: u64,
+    pub total_bytes: u64,
+    pub hydrated_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,6 +76,8 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Pong { protocol_version: u32 },
     Status(DaemonStatus),
+    Pins(Vec<PinRuleInfo>),
+    Evicted { blobs_removed: usize },
     Ack,
     Error { code: String, message: String },
 }
@@ -112,7 +141,13 @@ pub enum DurableEventKind {
     },
     PolicyChanged {
         item_id: i64,
+        #[serde(default)]
+        path: Option<String>,
         policy: PolicyState,
+    },
+    ReplicaUpdated {
+        item_id: i64,
+        change_kind: String,
     },
 }
 
@@ -153,6 +188,75 @@ pub async fn send_request(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    handshake(&mut reader, &mut write_half).await?;
+
+    let req_line = encode_ndjson(&ClientFrame::Request(request))?;
+    write_half.write_all(req_line.as_bytes()).await?;
+    write_half.flush().await?;
+
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Err(IpcError::Protocol(
+            "daemon closed connection before response".into(),
+        ));
+    }
+    match decode_ndjson::<ServerFrame>(&line)? {
+        ServerFrame::Response(resp) => Ok(resp),
+        other => Err(IpcError::Protocol(format!(
+            "expected Response, got {other:?}"
+        ))),
+    }
+}
+
+/// Subscribes to the daemon's resumable NDJSON event stream (`DurableEvent` + `EphemeralEvent`).
+/// Invokes `on_frame` for each received frame; return `false` from `on_frame` to stop cleanly.
+#[cfg(unix)]
+pub async fn subscribe_events<F>(
+    socket_path: &std::path::Path,
+    after_seq: Option<i64>,
+    mut on_frame: F,
+) -> Result<(), IpcError>
+where
+    F: FnMut(ServerFrame) -> bool,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let stream = UnixStream::connect(socket_path).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    handshake(&mut reader, &mut write_half).await?;
+
+    let req_line = encode_ndjson(&ClientFrame::Request(IpcRequest::SubscribeEvents {
+        after_seq,
+    }))?;
+    write_half.write_all(req_line.as_bytes()).await?;
+    write_half.flush().await?;
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let frame: ServerFrame = decode_ndjson(&line)?;
+        if !on_frame(frame) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn handshake(
+    reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Result<(), IpcError> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
     let hello = encode_ndjson(&ClientFrame::Hello {
         protocol_version: IPC_PROTOCOL_VERSION,
     })?;
@@ -174,32 +278,13 @@ pub async fn send_request(
                     daemon: protocol_version,
                 });
             }
+            Ok(())
         }
         ServerFrame::Response(IpcResponse::Error { code, message }) => {
-            return Err(IpcError::Protocol(format!("{code}: {message}")));
+            Err(IpcError::Protocol(format!("{code}: {message}")))
         }
-        other => {
-            return Err(IpcError::Protocol(format!(
-                "expected Welcome, got {other:?}"
-            )));
-        }
-    }
-
-    let req_line = encode_ndjson(&ClientFrame::Request(request))?;
-    write_half.write_all(req_line.as_bytes()).await?;
-    write_half.flush().await?;
-
-    line.clear();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
-        return Err(IpcError::Protocol(
-            "daemon closed connection before response".into(),
-        ));
-    }
-    match decode_ndjson::<ServerFrame>(&line)? {
-        ServerFrame::Response(resp) => Ok(resp),
         other => Err(IpcError::Protocol(format!(
-            "expected Response, got {other:?}"
+            "expected Welcome, got {other:?}"
         ))),
     }
 }
@@ -222,6 +307,7 @@ mod tests {
         let req = ClientFrame::Request(IpcRequest::Pin {
             path: "/Docs".into(),
             recursive: true,
+            wait: false,
         });
         let r_dec: ClientFrame = decode_ndjson(&encode_ndjson(&req).unwrap()).unwrap();
         assert_eq!(r_dec, req);
@@ -231,6 +317,7 @@ mod tests {
             timestamp: Utc::now(),
             kind: DurableEventKind::PolicyChanged {
                 item_id: 42,
+                path: Some("/Docs".into()),
                 policy: PolicyState::Pinned,
             },
         });
@@ -246,5 +333,84 @@ mod tests {
         let p_line = encode_ndjson(&progress).unwrap();
         let p_dec: ServerFrame = decode_ndjson(&p_line).unwrap();
         assert_eq!(p_dec, progress);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_resumable_event_stream_handshakes_and_delivers_frames() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("test.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hello: ClientFrame = decode_ndjson(&line).unwrap();
+            assert_eq!(
+                hello,
+                ClientFrame::Hello {
+                    protocol_version: IPC_PROTOCOL_VERSION
+                }
+            );
+            w.write_all(
+                encode_ndjson(&ServerFrame::Welcome {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                })
+                .unwrap()
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let sub: ClientFrame = decode_ndjson(&line).unwrap();
+            assert_eq!(
+                sub,
+                ClientFrame::Request(IpcRequest::SubscribeEvents { after_seq: Some(5) })
+            );
+
+            let durable = ServerFrame::DurableEvent(DurableEvent {
+                seq: 6,
+                timestamp: Utc::now(),
+                kind: DurableEventKind::PolicyChanged {
+                    item_id: 9,
+                    path: Some("/Docs".into()),
+                    policy: PolicyState::Pinned,
+                },
+            });
+            let ephemeral = ServerFrame::EphemeralEvent(EphemeralEvent::TransferProgress {
+                item_id: 9,
+                direction: TransferDirection::Download,
+                bytes: 512,
+                total: Some(1024),
+            });
+            w.write_all(encode_ndjson(&durable).unwrap().as_bytes())
+                .await
+                .unwrap();
+            w.write_all(encode_ndjson(&ephemeral).unwrap().as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        subscribe_events(&sock, Some(5), |frame| {
+            received.push(frame);
+            received.len() < 2
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(received.len(), 2);
+        assert!(matches!(received[0], ServerFrame::DurableEvent(ref e) if e.seq == 6));
+        assert!(matches!(received[1], ServerFrame::EphemeralEvent(_)));
     }
 }

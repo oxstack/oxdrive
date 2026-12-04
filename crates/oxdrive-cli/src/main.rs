@@ -4,13 +4,17 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use oxdrive_core::auth::{DEFAULT_ACCOUNT_KEY, HybridTokenStore, OAuthClient, TokenStore};
+use oxdrive_core::cache::HydrationCache;
 use oxdrive_core::db::ReplicaDb;
 use oxdrive_core::drive::{DriveApi, DriveClient};
-use oxdrive_core::model::ItemKind;
+use oxdrive_core::hydrator::HydrationWorker;
+use oxdrive_core::model::{ItemKind, PinPolicy};
 use oxdrive_core::probe::{run_concurrency_probe, run_smoke_probe};
 use oxdrive_core::sync::SyncEngine;
 use oxdrive_core::{AppPaths, Config, OAuthClientConfig};
-use oxdrive_ipc::{IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse};
+use oxdrive_ipc::{
+    DurableEventKind, EphemeralEvent, IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, ServerFrame,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,6 +40,38 @@ enum Command {
     Ls {
         #[arg(default_value = "/")]
         path: String,
+    },
+    /// Pin a folder or file to keep it permanently hydrated offline.
+    Pin {
+        path: String,
+        /// Pin only this item without recursively pinning descendants.
+        #[arg(long)]
+        no_recursive: bool,
+        /// Wait until all pinned files in the target are hydrated locally.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value = DEFAULT_ACCOUNT_KEY)]
+        account: String,
+    },
+    /// Remove an explicit pin rule so clean blobs return to online-only LRU cache.
+    Unpin {
+        path: String,
+        /// Immediately run LRU eviction to reclaim disk space if over cache cap.
+        #[arg(long)]
+        reclaim: bool,
+    },
+    /// List active selective-sync pin rules and their offline hydration progress.
+    Pins,
+    /// Evict unleased clean cached blobs to honor cache_limit_bytes.
+    Evict,
+    /// Stream live resumable daemon events and transfer progress over IPC.
+    Watch {
+        /// Replay missed durable events strictly after this sequence number.
+        #[arg(long)]
+        after_seq: Option<i64>,
+        /// Output raw NDJSON frames instead of formatted lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Trigger an immediate My Drive crawl or incremental Changes poll.
     Sync {
@@ -151,6 +187,16 @@ async fn main() -> Result<()> {
         }
         Command::Status { account } => handle_status(&paths, &account).await?,
         Command::Ls { path } => handle_ls(&paths, &path)?,
+        Command::Pin {
+            path,
+            no_recursive,
+            wait,
+            account,
+        } => handle_pin(&paths, &path, !no_recursive, wait, &account).await?,
+        Command::Unpin { path, reclaim } => handle_unpin(&paths, &path, reclaim).await?,
+        Command::Pins => handle_pins(&paths).await?,
+        Command::Evict => handle_evict(&paths).await?,
+        Command::Watch { after_seq, json } => handle_watch(&paths, after_seq, json).await?,
         Command::Sync { account } => handle_sync(&paths, &account).await?,
         Command::Open { path, print_url } => handle_open(&paths, &path, print_url)?,
         Command::Auth { command } => handle_auth(command, &paths).await?,
@@ -180,6 +226,7 @@ async fn handle_status(paths: &AppPaths, account: &str) -> Result<()> {
         );
         println!("mount:         {} (mounted={})", st.mount_path, st.mounted);
         println!("sync_state:    {:?}", st.sync_state);
+        println!("active_dl:     {}", st.active_downloads);
         println!("pending_up:    {}", st.pending_uploads);
         println!("conflicts:     {}", st.conflicts);
         println!("change_seq:    {}", st.latest_event_seq);
@@ -194,9 +241,10 @@ async fn handle_status(paths: &AppPaths, account: &str) -> Result<()> {
             println!("account:       {}", acct.email);
         }
         println!("items:         {} (dirents={})", stats.items, stats.dirents);
+        println!("pin_rules:     {}", stats.pin_rules);
         println!(
-            "cache:         {} blob(s), {} bytes",
-            stats.blobs, stats.cached_bytes
+            "storage:       {} blob(s), cached={}B, pinned={}B",
+            stats.blobs, stats.cached_bytes, stats.pinned_bytes
         );
         println!("change_seq:    {}", stats.latest_change_seq);
     } else {
@@ -214,14 +262,7 @@ fn handle_ls(paths: &AppPaths, path: &str) -> Result<()> {
     };
 
     if target.kind != ItemKind::Folder {
-        let hydrated = db.has_hydrated_blob(target.local_id)?;
-        let state = if target.kind == ItemKind::GoogleDoc {
-            "gdoc"
-        } else if hydrated {
-            "cached"
-        } else {
-            "remote"
-        };
+        let state = item_display_state(&db, &target)?;
         println!(
             "{:<8} {:>10}  {}",
             state,
@@ -233,18 +274,7 @@ fn handle_ls(paths: &AppPaths, path: &str) -> Result<()> {
 
     let entries = db.list_dirents(target.local_id)?;
     for entry in entries {
-        let state = match entry.item.kind {
-            ItemKind::Folder => "dir",
-            ItemKind::GoogleDoc => "gdoc",
-            ItemKind::Shortcut => "link",
-            ItemKind::File => {
-                if db.has_hydrated_blob(entry.item.local_id)? {
-                    "cached"
-                } else {
-                    "remote"
-                }
-            }
-        };
+        let state = item_display_state(&db, &entry.item)?;
         println!(
             "{:<8} {:>10}  {}",
             state,
@@ -253,6 +283,277 @@ fn handle_ls(paths: &AppPaths, path: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn item_display_state(
+    db: &ReplicaDb,
+    item: &oxdrive_core::model::ItemRecord,
+) -> Result<&'static str> {
+    let eff = db.effective_policy(item.local_id)?;
+    Ok(match item.kind {
+        ItemKind::Folder => {
+            if eff == PinPolicy::Pinned {
+                "dir[pin]"
+            } else {
+                "dir"
+            }
+        }
+        ItemKind::GoogleDoc => "gdoc",
+        ItemKind::Shortcut => "link",
+        ItemKind::File => {
+            let hydrated = db.has_hydrated_blob(item.local_id)?;
+            match (eff, hydrated) {
+                (PinPolicy::Pinned, true) => "pinned",
+                (PinPolicy::Pinned, false) => "pin*",
+                (_, true) => "cached",
+                (_, false) => "remote",
+            }
+        }
+    })
+}
+
+async fn handle_pin(
+    paths: &AppPaths,
+    path: &str,
+    recursive: bool,
+    wait: bool,
+    account: &str,
+) -> Result<()> {
+    #[cfg(unix)]
+    if paths.ipc_socket().exists() {
+        match oxdrive_ipc::send_request(
+            &paths.ipc_socket(),
+            IpcRequest::Pin {
+                path: path.to_string(),
+                recursive,
+                wait,
+            },
+        )
+        .await
+        {
+            Ok(IpcResponse::Ack) => {
+                println!(
+                    "Pinned {path} (recursive={recursive}){}.",
+                    if wait { " and hydrated" } else { "" }
+                );
+                return Ok(());
+            }
+            Ok(IpcResponse::Error { code, message }) => {
+                bail!("daemon pin error ({code}): {message}");
+            }
+            _ => {}
+        }
+    }
+
+    paths.ensure_dirs()?;
+    let db = Arc::new(Mutex::new(ReplicaDb::open(&paths.db_file())?));
+    let item_id = {
+        let mut guard = db.lock().unwrap();
+        let Some(item) = guard.resolve_path(path)? else {
+            bail!("path not found in local replica: {path}");
+        };
+        guard.set_pin_rule(item.local_id, PinPolicy::Pinned, recursive, false)?;
+        item.local_id
+    };
+
+    if wait {
+        let cfg = Config::load_or_default(&paths.config_file())?;
+        let drive: Arc<dyn DriveApi> = Arc::new(authenticated_drive_client(paths, account).await?);
+        let cache = Arc::new(HydrationCache::with_limits(
+            drive,
+            Arc::clone(&db),
+            paths.blobs_dir(),
+            paths.staging_dir(),
+            cfg.cache_limit_bytes,
+            cfg.min_free_disk_bytes,
+            cfg.bandwidth_limit_bytes_per_sec,
+        )?);
+        let worker = HydrationWorker::new(Arc::clone(&db), cache, cfg.max_concurrent_downloads);
+        let stats = worker.drain_once().await?;
+        println!(
+            "Pinned {path} (id={item_id}): hydrated={} failed={} no_space={}",
+            stats.hydrated, stats.failed, stats.no_space
+        );
+    } else {
+        let prog = db.lock().unwrap().pin_progress(item_id, recursive)?;
+        println!(
+            "Pinned {path} (recursive={recursive}): {}/{} files hydrated ({}/{} bytes)",
+            prog.hydrated_files, prog.total_files, prog.hydrated_bytes, prog.total_bytes
+        );
+    }
+    Ok(())
+}
+
+async fn handle_unpin(paths: &AppPaths, path: &str, reclaim: bool) -> Result<()> {
+    #[cfg(unix)]
+    if paths.ipc_socket().exists() {
+        match oxdrive_ipc::send_request(
+            &paths.ipc_socket(),
+            IpcRequest::Unpin {
+                path: path.to_string(),
+                reclaim,
+            },
+        )
+        .await
+        {
+            Ok(IpcResponse::Ack) => {
+                println!("Unpinned {path}.");
+                return Ok(());
+            }
+            Ok(IpcResponse::Error { code, message }) => {
+                bail!("daemon unpin error ({code}): {message}");
+            }
+            _ => {}
+        }
+    }
+
+    let mut db = ReplicaDb::open(&paths.db_file())?;
+    let Some(item) = db.resolve_path(path)? else {
+        bail!("path not found in local replica: {path}");
+    };
+    let (effective, _) = db.clear_pin_rule(item.local_id)?;
+    println!(
+        "Removed explicit pin on {path} (effective policy is now {}).",
+        effective.as_str()
+    );
+    Ok(())
+}
+
+async fn handle_pins(paths: &AppPaths) -> Result<()> {
+    #[cfg(unix)]
+    if paths.ipc_socket().exists()
+        && let Ok(IpcResponse::Pins(pins)) =
+            oxdrive_ipc::send_request(&paths.ipc_socket(), IpcRequest::ListPins).await
+    {
+        if pins.is_empty() {
+            println!("No active pin rules.");
+            return Ok(());
+        }
+        for p in pins {
+            println!(
+                "{:<11} {:>4}/{:<4} files  {:>10}/{:<10} B  {}{}",
+                format!("{:?}", p.policy).to_lowercase(),
+                p.hydrated_files,
+                p.total_files,
+                p.hydrated_bytes,
+                p.total_bytes,
+                p.path,
+                if p.recursive { " (recursive)" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+
+    let db = ReplicaDb::open(&paths.db_file())?;
+    let rules = db.list_pin_rules()?;
+    if rules.is_empty() {
+        println!("No active pin rules.");
+        return Ok(());
+    }
+    for r in rules {
+        println!(
+            "{:<11} {:>4}/{:<4} files  {:>10}/{:<10} B  {}{}",
+            r.policy.as_str(),
+            r.progress.hydrated_files,
+            r.progress.total_files,
+            r.progress.hydrated_bytes,
+            r.progress.total_bytes,
+            r.path,
+            if r.recursive { " (recursive)" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+async fn handle_evict(paths: &AppPaths) -> Result<()> {
+    #[cfg(unix)]
+    if paths.ipc_socket().exists() {
+        match oxdrive_ipc::send_request(&paths.ipc_socket(), IpcRequest::EvictCache).await {
+            Ok(IpcResponse::Evicted { blobs_removed }) => {
+                println!("Evicted {blobs_removed} cached blob(s).");
+                return Ok(());
+            }
+            Ok(IpcResponse::Error { code, message }) => {
+                bail!("daemon evict error ({code}): {message}");
+            }
+            _ => {}
+        }
+    }
+
+    bail!("oxdrive-daemon is not running; start it or run `oxdrive status` first")
+}
+
+async fn handle_watch(paths: &AppPaths, after_seq: Option<i64>, json: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let sock = paths.ipc_socket();
+        if !sock.exists() {
+            bail!(
+                "oxdrive-daemon socket not found at {}; start `oxdrive-daemon` first",
+                sock.display()
+            );
+        }
+        oxdrive_ipc::subscribe_events(&sock, after_seq, |frame| {
+            if json {
+                if let Ok(s) = serde_json::to_string(&frame) {
+                    println!("{s}");
+                }
+            } else {
+                match frame {
+                    ServerFrame::DurableEvent(ev) => match ev.kind {
+                        DurableEventKind::PolicyChanged {
+                            item_id,
+                            path,
+                            policy,
+                        } => println!(
+                            "[seq={}] policy {:?} item={} {}",
+                            ev.seq,
+                            policy,
+                            item_id,
+                            path.as_deref().unwrap_or("")
+                        ),
+                        DurableEventKind::ReplicaUpdated {
+                            item_id,
+                            change_kind,
+                        } => println!("[seq={}] {} item={}", ev.seq, change_kind, item_id),
+                        DurableEventKind::SyncStateChanged { state } => {
+                            println!("[seq={}] state={:?}", ev.seq, state)
+                        }
+                        DurableEventKind::ConflictDetected {
+                            item_id,
+                            path,
+                            reason,
+                        } => println!("[seq={}] conflict item={item_id} {path}: {reason}", ev.seq),
+                    },
+                    ServerFrame::EphemeralEvent(EphemeralEvent::TransferProgress {
+                        item_id,
+                        direction,
+                        bytes,
+                        total,
+                    }) => {
+                        println!(
+                            "[progress] {:?} item={} {}/{} bytes",
+                            direction,
+                            item_id,
+                            bytes,
+                            total
+                                .map(|t| t.to_string())
+                                .unwrap_or_else(|| "?".to_string())
+                        );
+                    }
+                    other => println!("{other:?}"),
+                }
+            }
+            true
+        })
+        .await?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (paths, after_seq, json);
+        bail!("IPC watch requires Unix domain sockets")
+    }
 }
 
 async fn handle_sync(paths: &AppPaths, account: &str) -> Result<()> {
@@ -450,6 +751,8 @@ fn handle_db(command: DbCommand, paths: &AppPaths) -> Result<()> {
             println!("dirents:        {}", stats.dirents);
             println!("blobs:          {}", stats.blobs);
             println!("cached_bytes:   {}", stats.cached_bytes);
+            println!("pinned_bytes:   {}", stats.pinned_bytes);
+            println!("pin_rules:      {}", stats.pin_rules);
             println!("change_seq:     {}", stats.latest_change_seq);
         }
     }

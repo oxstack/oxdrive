@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::Utc;
 use clap::Parser;
 use oxdrive_core::auth::{DEFAULT_ACCOUNT_KEY, HybridTokenStore, OAuthClient};
 use oxdrive_core::cache::HydrationCache;
@@ -14,15 +15,18 @@ use oxdrive_core::drive::{
     DriveListResponse, FileListResponse, FileWithEtag, GeneratedIdsResponse, ListFilesParams,
     RevisionListResponse, UpdateFileMetadata, UploadOutcome,
 };
+use oxdrive_core::hydrator::HydrationWorker;
+use oxdrive_core::model::{LocalChangeEvent, PinPolicy};
 use oxdrive_core::sync::SyncEngine;
 use oxdrive_core::{AppPaths, Config};
 use oxdrive_ipc::{
-    ClientFrame, DaemonStatus, IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, ServerFrame,
-    SyncState, decode_ndjson, encode_ndjson,
+    ClientFrame, DaemonStatus, DurableEvent, DurableEventKind, EphemeralEvent,
+    IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, PinRuleInfo, PolicyState, ServerFrame,
+    SyncState, TransferDirection, decode_ndjson, encode_ndjson,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, broadcast};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
@@ -150,9 +154,12 @@ struct DaemonContext {
     account: String,
     mount_path: PathBuf,
     db: Arc<Mutex<ReplicaDb>>,
+    cache: Arc<HydrationCache>,
+    hydrator: Arc<HydrationWorker>,
     sync: Arc<SyncEngine>,
     state: RwLock<SyncState>,
     mounted: RwLock<bool>,
+    durable_tx: broadcast::Sender<DurableEvent>,
 }
 
 impl DaemonContext {
@@ -174,10 +181,51 @@ impl DaemonContext {
             mounted: *self.mounted.read().await,
             sync_state: *self.state.read().await,
             pending_uploads: 0,
-            active_downloads: 0,
+            active_downloads: self.cache.active_downloads(),
             conflicts: 0,
             latest_event_seq,
         }
+    }
+
+    fn emit_durable(&self, event: DurableEvent) {
+        let _ = self.durable_tx.send(event);
+    }
+}
+
+fn to_ipc_policy(policy: PinPolicy) -> PolicyState {
+    match policy {
+        PinPolicy::Pinned => PolicyState::Pinned,
+        PinPolicy::OnlineOnly => PolicyState::OnlineOnly,
+        PinPolicy::Excluded => PolicyState::Excluded,
+    }
+}
+
+fn change_row_to_durable_event(ev: &LocalChangeEvent) -> DurableEvent {
+    let kind = if ev.change_kind == "policy_changed" {
+        let pol = match ev.payload.get("policy").and_then(|v| v.as_str()) {
+            Some("pinned") => PolicyState::Pinned,
+            Some("excluded") => PolicyState::Excluded,
+            _ => PolicyState::OnlineOnly,
+        };
+        DurableEventKind::PolicyChanged {
+            item_id: ev.local_id.as_i64(),
+            path: ev
+                .payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            policy: pol,
+        }
+    } else {
+        DurableEventKind::ReplicaUpdated {
+            item_id: ev.local_id.as_i64(),
+            change_kind: ev.change_kind.clone(),
+        }
+    };
+    DurableEvent {
+        seq: ev.seq,
+        timestamp: ev.created_at,
+        kind,
     }
 }
 
@@ -217,26 +265,37 @@ async fn main() -> Result<()> {
     });
 
     let db = Arc::new(Mutex::new(ReplicaDb::open(&paths.db_file())?));
-    let cache = Arc::new(HydrationCache::new(
+    let cache = Arc::new(HydrationCache::with_limits(
         Arc::clone(&drive),
         Arc::clone(&db),
         paths.blobs_dir(),
         paths.staging_dir(),
         cfg.cache_limit_bytes,
+        cfg.min_free_disk_bytes,
+        cfg.bandwidth_limit_bytes_per_sec,
     )?);
+    let hydrator = Arc::new(HydrationWorker::new(
+        Arc::clone(&db),
+        Arc::clone(&cache),
+        cfg.max_concurrent_downloads,
+    ));
     let sync = Arc::new(SyncEngine::new(
         Arc::clone(&drive),
         Arc::clone(&db),
         args.account.clone(),
     ));
+    let (durable_tx, _) = broadcast::channel(256);
 
     let ctx = Arc::new(DaemonContext {
         account: args.account.clone(),
         mount_path: mount_path.clone(),
         db: Arc::clone(&db),
+        cache: Arc::clone(&cache),
+        hydrator: Arc::clone(&hydrator),
         sync: Arc::clone(&sync),
         state: RwLock::new(SyncState::Syncing),
         mounted: RwLock::new(false),
+        durable_tx,
     });
 
     // Initial gap-free bootstrap or cursor resume before mounting.
@@ -255,6 +314,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Spawn bounded background hydration worker for pinned folders/files.
+    let hydrator_task = Arc::clone(&hydrator).spawn_loop();
+    hydrator.notify();
+
     #[cfg(target_os = "linux")]
     let mounted_fs = {
         let m = oxdrive_vfs::readonly::spawn_readonly_mount(
@@ -270,7 +333,6 @@ async fn main() -> Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     let mounted_fs: Option<()> = {
-        let _ = &cache;
         warn!("FUSE3 mount is only active on Linux in Phase 1");
         None
     };
@@ -316,9 +378,16 @@ async fn main() -> Result<()> {
 
     let poll_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(poll_interval);
-        ticker.tick().await; // skip immediate tick (we just synced)
+        ticker.tick().await;
         loop {
             ticker.tick().await;
+            let seq_before = poll_ctx
+                .db
+                .lock()
+                .unwrap()
+                .stats()
+                .map(|s| s.latest_change_seq)
+                .unwrap_or(0);
             *poll_ctx.state.write().await = SyncState::Syncing;
             match poll_ctx.sync.sync_once().await {
                 Ok(outcome) => {
@@ -327,6 +396,19 @@ async fn main() -> Result<()> {
                         for id in &outcome.invalidated_items {
                             let _ = notifier.inval_inode(id.as_u64(), 0, 0);
                         }
+                    }
+                    if outcome.applied_changes > 0 {
+                        let new_events = poll_ctx
+                            .db
+                            .lock()
+                            .unwrap()
+                            .enumerate_local_changes(seq_before, 200)
+                            .unwrap_or_default();
+                        for ev in &new_events {
+                            poll_ctx.emit_durable(change_row_to_durable_event(ev));
+                        }
+                        // Newly discovered files inside pinned folders get hydrated automatically!
+                        poll_ctx.hydrator.notify();
                     }
                     *poll_ctx.state.write().await = SyncState::Idle;
                 }
@@ -338,11 +420,11 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Wait for Ctrl-C / SIGTERM for clean shutdown.
     tokio::signal::ctrl_c().await?;
     info!("shutting down oxdrive-daemon");
     ipc_task.abort();
     poll_task.abort();
+    hydrator_task.abort();
     let _ = std::fs::remove_file(&sock_path);
 
     #[cfg(target_os = "linux")]
@@ -399,54 +481,254 @@ async fn handle_ipc_connection(stream: UnixStream, ctx: Arc<DaemonContext>) -> R
         if n == 0 {
             break;
         }
-        let resp = match decode_ndjson::<ClientFrame>(&line)? {
-            ClientFrame::Request(IpcRequest::Ping) => IpcResponse::Pong {
-                protocol_version: IPC_PROTOCOL_VERSION,
-            },
-            ClientFrame::Request(IpcRequest::Status) => IpcResponse::Status(ctx.status().await),
-            ClientFrame::Request(IpcRequest::SyncNow { wait }) => {
-                if wait {
-                    *ctx.state.write().await = SyncState::Syncing;
-                    match ctx.sync.sync_once().await {
-                        Ok(_) => {
-                            *ctx.state.write().await = SyncState::Idle;
-                            IpcResponse::Ack
-                        }
-                        Err(e) => {
-                            *ctx.state.write().await = SyncState::Error;
-                            IpcResponse::Error {
-                                code: "sync_failed".into(),
-                                message: e.to_string(),
-                            }
+        match decode_ndjson::<ClientFrame>(&line)? {
+            ClientFrame::Request(IpcRequest::SubscribeEvents { after_seq }) => {
+                stream_events_to_client(&ctx, after_seq, &mut write_half).await?;
+                break;
+            }
+            ClientFrame::Request(req) => {
+                let resp = dispatch_request(&ctx, req).await;
+                let out = encode_ndjson(&ServerFrame::Response(resp))?;
+                write_half.write_all(out.as_bytes()).await?;
+                write_half.flush().await?;
+            }
+            ClientFrame::Hello { .. } => {
+                let out = encode_ndjson(&ServerFrame::Response(IpcResponse::Error {
+                    code: "duplicate_hello".into(),
+                    message: "hello already completed".into(),
+                }))?;
+                write_half.write_all(out.as_bytes()).await?;
+                write_half.flush().await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch_request(ctx: &Arc<DaemonContext>, req: IpcRequest) -> IpcResponse {
+    match req {
+        IpcRequest::Ping => IpcResponse::Pong {
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        IpcRequest::Status => IpcResponse::Status(ctx.status().await),
+        IpcRequest::Pin {
+            path,
+            recursive,
+            wait,
+        } => {
+            let resolved = {
+                let mut db = ctx.db.lock().unwrap();
+                match db.resolve_path(&path) {
+                    Ok(Some(item)) => {
+                        match db.set_pin_rule(item.local_id, PinPolicy::Pinned, recursive, false) {
+                            Ok(seq) => Ok((item.local_id, seq)),
+                            Err(e) => Err(e.to_string()),
                         }
                     }
-                } else {
-                    let sync = Arc::clone(&ctx.sync);
-                    tokio::spawn(async move {
-                        let _ = sync.sync_once().await;
+                    Ok(None) => Err(format!("path not found: {path}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            match resolved {
+                Ok((local_id, seq)) => {
+                    ctx.emit_durable(DurableEvent {
+                        seq,
+                        timestamp: Utc::now(),
+                        kind: DurableEventKind::PolicyChanged {
+                            item_id: local_id.as_i64(),
+                            path: Some(path),
+                            policy: PolicyState::Pinned,
+                        },
                     });
+                    ctx.hydrator.notify();
+                    if wait && let Err(e) = ctx.hydrator.drain_once().await {
+                        return IpcResponse::Error {
+                            code: "hydration_failed".into(),
+                            message: e.to_string(),
+                        };
+                    }
                     IpcResponse::Ack
                 }
+                Err(message) => IpcResponse::Error {
+                    code: "pin_failed".into(),
+                    message,
+                },
             }
-            ClientFrame::Request(IpcRequest::Pin { .. } | IpcRequest::Unpin { .. }) => {
-                IpcResponse::Error {
-                    code: "unimplemented".into(),
-                    message: "pin/unpin arrives in Phase 2".into(),
+        }
+        IpcRequest::Unpin { path, reclaim } => {
+            let resolved = {
+                let mut db = ctx.db.lock().unwrap();
+                match db.resolve_path(&path) {
+                    Ok(Some(item)) => match db.clear_pin_rule(item.local_id) {
+                        Ok((eff, seq)) => Ok((item.local_id, eff, seq)),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    Ok(None) => Err(format!("path not found: {path}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            match resolved {
+                Ok((local_id, eff, seq)) => {
+                    ctx.emit_durable(DurableEvent {
+                        seq,
+                        timestamp: Utc::now(),
+                        kind: DurableEventKind::PolicyChanged {
+                            item_id: local_id.as_i64(),
+                            path: Some(path),
+                            policy: to_ipc_policy(eff),
+                        },
+                    });
+                    if reclaim {
+                        let _ = ctx.cache.evict_lru_if_needed();
+                    }
+                    IpcResponse::Ack
+                }
+                Err(message) => IpcResponse::Error {
+                    code: "unpin_failed".into(),
+                    message,
+                },
+            }
+        }
+        IpcRequest::ListPins => {
+            let db = ctx.db.lock().unwrap();
+            match db.list_pin_rules() {
+                Ok(rules) => IpcResponse::Pins(
+                    rules
+                        .into_iter()
+                        .map(|r| PinRuleInfo {
+                            local_id: r.local_id.as_i64(),
+                            path: r.path,
+                            policy: to_ipc_policy(r.policy),
+                            recursive: r.recursive,
+                            total_files: r.progress.total_files,
+                            hydrated_files: r.progress.hydrated_files,
+                            total_bytes: r.progress.total_bytes,
+                            hydrated_bytes: r.progress.hydrated_bytes,
+                        })
+                        .collect(),
+                ),
+                Err(e) => IpcResponse::Error {
+                    code: "list_pins_failed".into(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::EvictCache => match ctx.cache.evict_lru_if_needed() {
+            Ok(blobs_removed) => IpcResponse::Evicted { blobs_removed },
+            Err(e) => IpcResponse::Error {
+                code: "evict_failed".into(),
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::SyncNow { wait } => {
+            if wait {
+                *ctx.state.write().await = SyncState::Syncing;
+                match ctx.sync.sync_once().await {
+                    Ok(_) => {
+                        *ctx.state.write().await = SyncState::Idle;
+                        ctx.hydrator.notify();
+                        IpcResponse::Ack
+                    }
+                    Err(e) => {
+                        *ctx.state.write().await = SyncState::Error;
+                        IpcResponse::Error {
+                            code: "sync_failed".into(),
+                            message: e.to_string(),
+                        }
+                    }
+                }
+            } else {
+                let sync = Arc::clone(&ctx.sync);
+                let hydrator = Arc::clone(&ctx.hydrator);
+                tokio::spawn(async move {
+                    if sync.sync_once().await.is_ok() {
+                        hydrator.notify();
+                    }
+                });
+                IpcResponse::Ack
+            }
+        }
+        IpcRequest::SubscribeEvents { .. } => IpcResponse::Ack,
+    }
+}
+
+async fn stream_events_to_client(
+    ctx: &Arc<DaemonContext>,
+    after_seq: Option<i64>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Result<()> {
+    // Subscribe BEFORE replaying SQLite so no live event is missed in the gap.
+    let mut durable_rx = ctx.durable_tx.subscribe();
+    let mut progress_rx = ctx.cache.subscribe_progress();
+
+    let mut last_seq = after_seq.unwrap_or(0);
+    if after_seq.is_some() {
+        let backlog = {
+            let db = ctx.db.lock().unwrap();
+            db.enumerate_local_changes(last_seq, 500)?
+        };
+        for ev in &backlog {
+            let frame = ServerFrame::DurableEvent(change_row_to_durable_event(ev));
+            let line = encode_ndjson(&frame)?;
+            write_half.write_all(line.as_bytes()).await?;
+            last_seq = last_seq.max(ev.seq);
+        }
+        write_half.flush().await?;
+    }
+
+    loop {
+        tokio::select! {
+            res = durable_rx.recv() => {
+                match res {
+                    Ok(ev) => {
+                        if ev.seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = ev.seq;
+                        let line = encode_ndjson(&ServerFrame::DurableEvent(ev))?;
+                        if write_half.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Catch up durably from SQLite on lag.
+                        let catchup = {
+                            let db = ctx.db.lock().unwrap();
+                            db.enumerate_local_changes(last_seq, 500).unwrap_or_default()
+                        };
+                        for ev in &catchup {
+                            let line = encode_ndjson(&ServerFrame::DurableEvent(change_row_to_durable_event(ev)))?;
+                            if write_half.write_all(line.as_bytes()).await.is_err() {
+                                return Ok(());
+                            }
+                            last_seq = last_seq.max(ev.seq);
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            ClientFrame::Request(IpcRequest::SubscribeEvents { .. }) => IpcResponse::Error {
-                code: "unimplemented".into(),
-                message: "event streaming arrives in Phase 2".into(),
-            },
-            ClientFrame::Hello { .. } => IpcResponse::Error {
-                code: "duplicate_hello".into(),
-                message: "hello already completed".into(),
-            },
-        };
-
-        let out = encode_ndjson(&ServerFrame::Response(resp))?;
-        write_half.write_all(out.as_bytes()).await?;
-        write_half.flush().await?;
+            res = progress_rx.recv() => {
+                match res {
+                    Ok(prog) => {
+                        let frame = ServerFrame::EphemeralEvent(EphemeralEvent::TransferProgress {
+                            item_id: prog.item_id.as_i64(),
+                            direction: TransferDirection::Download,
+                            bytes: prog.bytes,
+                            total: prog.total,
+                        });
+                        let line = encode_ndjson(&frame)?;
+                        if write_half.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
     }
     Ok(())
 }
