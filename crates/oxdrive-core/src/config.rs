@@ -178,7 +178,26 @@ impl Config {
         Ok(())
     }
 
-    /// Resolves OAuth client credentials from environment variables first, then config.toml.
+    /// Built-in OAuth Desktop client embedded at compile time (used in official release builds
+    /// via `OXDRIVE_DEFAULT_CLIENT_ID` / `OXDRIVE_DEFAULT_CLIENT_SECRET` so users can sign in
+    /// without configuring their own Google Cloud project).
+    pub fn builtin_oauth() -> Option<OAuthClientConfig> {
+        let client_id = option_env!("OXDRIVE_DEFAULT_CLIENT_ID")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let client_secret = option_env!("OXDRIVE_DEFAULT_CLIENT_SECRET")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Some(OAuthClientConfig {
+            client_id: client_id.to_string(),
+            client_secret,
+            scopes: default_scopes(),
+        })
+    }
+
+    /// Resolves OAuth client credentials from environment variables first, then `config.toml`,
+    /// then compile-time embedded defaults (`OXDRIVE_DEFAULT_CLIENT_ID`).
     pub fn resolve_oauth(&self) -> Result<OAuthClientConfig> {
         if let Ok(client_id) = std::env::var("OXDRIVE_CLIENT_ID")
             && !client_id.trim().is_empty()
@@ -197,21 +216,23 @@ impl Config {
                     .unwrap_or_else(default_scopes),
             });
         }
-        self.oauth
+        if let Some(mut o) = self
+            .oauth
             .clone()
             .filter(|o| !o.client_id.trim().is_empty())
-            .map(|mut o| {
-                if o.scopes.is_empty() {
-                    o.scopes = default_scopes();
-                }
-                o
-            })
-            .ok_or_else(|| {
-                CoreError::Config(
-                    "missing Google OAuth client_id; set OXDRIVE_CLIENT_ID or run `oxdrive auth configure --client-id <ID>`"
-                        .into(),
-                )
-            })
+        {
+            if o.scopes.is_empty() {
+                o.scopes = default_scopes();
+            }
+            return Ok(o);
+        }
+        if let Some(builtin) = Self::builtin_oauth() {
+            return Ok(builtin);
+        }
+        Err(CoreError::Config(
+            "missing Google OAuth client_id; set OXDRIVE_CLIENT_ID or run `oxdrive auth configure --client-id <ID>`"
+                .into(),
+        ))
     }
 }
 
