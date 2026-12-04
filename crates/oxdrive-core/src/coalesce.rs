@@ -5,6 +5,9 @@
 //! swap+truncate, Vim `backupcopy=no` backup-rename, in-place `O_TRUNC`, lock/swap churn) with
 //! one general state machine — never relying on `*.tmp` heuristics to decide file identity.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
@@ -14,6 +17,27 @@ use crate::error::{CoreError, Result};
 use crate::model::{ContentVersion, ItemRecord, LocalItemId};
 
 pub const DEFAULT_SETTLE_SECS: i64 = 3;
+
+/// Per-item working-file lock registry shared between the VFS adapter and `UploadWorker`.
+///
+/// Writers acquire `lock_for(local_id)` while mutating or renaming a working file, and
+/// `UploadWorker` acquires the same lock while re-verifying `open_writers == 0` and copying
+/// the working file into staging — structurally preventing torn mid-write snapshots!
+#[derive(Debug, Default)]
+pub struct WorkingFileLocks {
+    locks: Mutex<HashMap<LocalItemId, Arc<Mutex<()>>>>,
+}
+
+impl WorkingFileLocks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lock_for(&self, id: LocalItemId) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().unwrap();
+        Arc::clone(map.entry(id).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+}
 
 /// Result of `ReplicaDb::local_rename`, informing the VFS whether an atomic rename-over-target
 /// absorbed a local-only staging item into an established item.
@@ -60,7 +84,17 @@ impl ReplicaDb {
         name: &str,
         settle_secs: i64,
     ) -> Result<ItemRecord> {
-        let now = Utc::now();
+        self.local_create_file_at(account_id, parent_id, name, settle_secs, Utc::now())
+    }
+
+    pub fn local_create_file_at(
+        &mut self,
+        account_id: &str,
+        parent_id: LocalItemId,
+        name: &str,
+        settle_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<ItemRecord> {
         let now_str = now.to_rfc3339();
         let not_before = (now + Duration::seconds(settle_secs)).to_rfc3339();
 
@@ -309,7 +343,25 @@ impl ReplicaDb {
         new_name: &str,
         settle_secs: i64,
     ) -> Result<RenameResult> {
-        let now = Utc::now();
+        self.local_rename_at(
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+            settle_secs,
+            Utc::now(),
+        )
+    }
+
+    pub fn local_rename_at(
+        &mut self,
+        old_parent: LocalItemId,
+        old_name: &str,
+        new_parent: LocalItemId,
+        new_name: &str,
+        settle_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<RenameResult> {
         let now_str = now.to_rfc3339();
         let not_before = (now + Duration::seconds(settle_secs)).to_rfc3339();
 
@@ -469,27 +521,37 @@ impl ReplicaDb {
                     .optional()?;
                 let (base_rev, base_chk) = existing_dst_base.unwrap_or((dst_rev, dst_checksum));
 
-                // Transfer dirty marker from `src` -> `dst` (retaining `dst`'s remote base).
-                let src_dirty: Option<(String, String, Option<String>)> = tx
+                // Transfer dirty marker from `src` -> `dst` (retaining `dst`'s remote base
+                // and preserving open_writers / closed_at state!).
+                let src_dirty: Option<(String, String, Option<String>, i64)> = tx
                     .query_row(
-                        "SELECT working_path, fsynced_at, closed_at FROM dirty_markers WHERE local_id = ?1",
+                        "SELECT working_path, fsynced_at, closed_at, open_writers FROM dirty_markers WHERE local_id = ?1",
                         params![src_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                if let Some((working_path, fsynced_at, closed_at)) = src_dirty {
+                if let Some((working_path, fsynced_at, closed_at, open_writers)) = src_dirty {
                     tx.execute(
                         "DELETE FROM dirty_markers WHERE local_id = ?1",
                         params![src_id],
                     )?;
                     tx.execute(
-                        "INSERT INTO dirty_markers (local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                        "INSERT INTO dirty_markers (local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at, open_writers)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                          ON CONFLICT(local_id) DO UPDATE SET
                            working_path = excluded.working_path,
                            fsynced_at = excluded.fsynced_at,
-                           closed_at = excluded.closed_at",
-                        params![dst_id, working_path, base_rev, base_chk, fsynced_at, closed_at],
+                           closed_at = excluded.closed_at,
+                           open_writers = excluded.open_writers",
+                        params![
+                            dst_id,
+                            working_path,
+                            base_rev,
+                            base_chk,
+                            fsynced_at,
+                            closed_at,
+                            open_writers
+                        ],
                     )?;
                 }
 
@@ -853,9 +915,60 @@ impl ReplicaDb {
         Ok(LocalItemId(target_id))
     }
 
+    /// Records that a writer has opened `local_id` for writing.
+    ///
+    /// Increments `dirty_markers.open_writers` and clears `closed_at` so `UploadWorker` skips
+    /// this item for BOTH snapshots and `create_file` until all writers close!
+    pub fn mark_open_for_write(
+        &mut self,
+        local_id: LocalItemId,
+        working_path: &str,
+        base: &ContentVersion,
+    ) -> Result<()> {
+        self.mark_open_for_write_at(local_id, working_path, base, Utc::now())
+    }
+
+    pub fn mark_open_for_write_at(
+        &mut self,
+        local_id: LocalItemId,
+        working_path: &str,
+        base: &ContentVersion,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let now_str = now.to_rfc3339();
+        self.conn_mut().execute(
+            "INSERT INTO dirty_markers (local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at, open_writers)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 1)
+             ON CONFLICT(local_id) DO UPDATE SET
+               working_path = excluded.working_path,
+               base_head_revision = COALESCE(dirty_markers.base_head_revision, excluded.base_head_revision),
+               base_checksum = COALESCE(dirty_markers.base_checksum, excluded.base_checksum),
+               closed_at = NULL,
+               open_writers = dirty_markers.open_writers + 1",
+            params![
+                local_id.0,
+                working_path,
+                base.head_revision_id,
+                base.checksum,
+                now_str
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Updates an item's local `modified_time` (e.g. `utimensat` / `rsync -a` / `cp -p`).
+    pub fn local_set_mtime(&mut self, local_id: LocalItemId, mtime: DateTime<Utc>) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        self.conn_mut().execute(
+            "UPDATE items SET modified_time = ?2, updated_at = ?3 WHERE local_id = ?1",
+            params![local_id.0, mtime.to_rfc3339(), now_str],
+        )?;
+        Ok(())
+    }
+
     /// Durable `fsync` semantics (DESIGN.md Section 3): records a `dirty_markers` row without
     /// cutting a generation or moving the working file. Preserves the original remote base
-    /// `ContentVersion` across repeated writes/fsyncs until a generation is acked.
+    /// `ContentVersion` and current `open_writers` count across repeated writes/fsyncs.
     pub fn mark_dirty_fsync(
         &mut self,
         local_id: LocalItemId,
@@ -863,13 +976,24 @@ impl ReplicaDb {
         base: &ContentVersion,
         size_bytes: u64,
     ) -> Result<()> {
-        let now_str = Utc::now().to_rfc3339();
+        self.mark_dirty_fsync_at(local_id, working_path, base, size_bytes, Utc::now())
+    }
+
+    pub fn mark_dirty_fsync_at(
+        &mut self,
+        local_id: LocalItemId,
+        working_path: &str,
+        base: &ContentVersion,
+        size_bytes: u64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let now_str = now.to_rfc3339();
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO dirty_markers (local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+            "INSERT INTO dirty_markers (local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at, open_writers)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0)
              ON CONFLICT(local_id) DO UPDATE SET
                working_path = excluded.working_path,
                base_head_revision = COALESCE(dirty_markers.base_head_revision, excluded.base_head_revision),
@@ -892,16 +1016,48 @@ impl ReplicaDb {
         Ok(())
     }
 
-    /// Records that all writer handles for `local_id` have closed, starting the settle timer
-    /// before generation cut.
+    /// Records that a writer handle for `local_id` has closed. Decrements `open_writers`; when
+    /// the last writer closes (`open_writers == 0`), sets `closed_at = now` and resets any
+    /// pending `create_file` settle deadline to `now + settle_secs` so slow temp-then-rename
+    /// saves never upload prematurely!
     pub fn mark_dirty_closed(&mut self, local_id: LocalItemId, size_bytes: u64) -> Result<()> {
-        let now_str = Utc::now().to_rfc3339();
+        self.mark_dirty_closed_at(local_id, size_bytes, DEFAULT_SETTLE_SECS, Utc::now())
+    }
+
+    pub fn mark_dirty_closed_with_settle(
+        &mut self,
+        local_id: LocalItemId,
+        size_bytes: u64,
+        settle_secs: i64,
+    ) -> Result<()> {
+        self.mark_dirty_closed_at(local_id, size_bytes, settle_secs, Utc::now())
+    }
+
+    pub fn mark_dirty_closed_at(
+        &mut self,
+        local_id: LocalItemId,
+        size_bytes: u64,
+        settle_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let now_str = now.to_rfc3339();
+        let not_before = (now + Duration::seconds(settle_secs.max(0))).to_rfc3339();
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE dirty_markers SET closed_at = ?2 WHERE local_id = ?1",
+            "UPDATE dirty_markers
+             SET open_writers = MAX(open_writers - 1, 0),
+                 closed_at = CASE WHEN MAX(open_writers - 1, 0) = 0 THEN ?2 ELSE NULL END
+             WHERE local_id = ?1",
             params![local_id.0, now_str],
+        )?;
+        // Reset settle deadline on pending `create_file` so the quiet window runs AFTER close!
+        tx.execute(
+            "UPDATE operations
+             SET not_before = ?2, updated_at = ?3
+             WHERE local_id = ?1 AND op_type = 'create_file'",
+            params![local_id.0, not_before, now_str],
         )?;
         tx.execute(
             "UPDATE items SET size = ?2, modified_time = ?3, updated_at = ?3 WHERE local_id = ?1",
@@ -911,11 +1067,24 @@ impl ReplicaDb {
         Ok(())
     }
 
+    /// Startup crash recovery ONLY (must run before any new FUSE writer handles can open):
+    /// resets leftover `open_writers` to `0` and marks unclosed dirty markers ready so every
+    /// `fsync`ed working file left behind by a prior daemon crash is snapshotted and uploaded!
+    pub fn recover_crashed_dirty_markers(&mut self) -> Result<usize> {
+        let n = self.conn_mut().execute(
+            "UPDATE dirty_markers
+             SET open_writers = 0,
+                 closed_at = COALESCE(closed_at, fsynced_at)",
+            [],
+        )?;
+        Ok(n)
+    }
+
     pub fn get_dirty_marker(&self, local_id: LocalItemId) -> Result<Option<DirtyMarkerRow>> {
         let row = self
             .conn()
             .query_row(
-                "SELECT local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at
+                "SELECT local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at, open_writers
                  FROM dirty_markers WHERE local_id = ?1",
                 params![local_id.0],
                 |r| {
@@ -928,6 +1097,7 @@ impl ReplicaDb {
                         base_checksum: r.get(3)?,
                         fsynced_at: parse_rfc3339(&fsynced),
                         closed_at: closed.as_deref().map(parse_rfc3339),
+                        open_writers: r.get(6)?,
                     })
                 },
             )
@@ -976,27 +1146,37 @@ impl ReplicaDb {
 
     /// Lists dirty markers eligible for generation snapshotting.
     ///
-    /// - When `force_all == false`: only markers where all writers have closed (`closed_at IS NOT NULL`)
-    ///   and the quiet settle window has elapsed.
-    /// - When `force_all == true` (crash recovery on startup OR `oxdrive sync --wait`): ALL dirty
-    ///   markers, including those left open at a daemon crash.
+    /// **NEVER** returns any marker with `open_writers > 0` (preventing torn mid-write uploads
+    /// even during `oxdrive sync --wait`!). Startup crash recovery resets `open_writers = 0` via
+    /// `recover_crashed_dirty_markers()` before any handles can open.
     pub fn list_ready_dirty_markers(
         &self,
         settle_secs: i64,
-        force_all: bool,
+        ignore_settle: bool,
     ) -> Result<Vec<DirtyMarkerRow>> {
-        let cutoff = (Utc::now() - Duration::seconds(settle_secs.max(0))).to_rfc3339();
-        let sql = if force_all {
-            "SELECT local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at
-             FROM dirty_markers ORDER BY fsynced_at ASC"
-        } else {
-            "SELECT local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at
+        self.list_ready_dirty_markers_at(Utc::now(), settle_secs, ignore_settle)
+    }
+
+    pub fn list_ready_dirty_markers_at(
+        &self,
+        now: DateTime<Utc>,
+        settle_secs: i64,
+        ignore_settle: bool,
+    ) -> Result<Vec<DirtyMarkerRow>> {
+        let cutoff = (now - Duration::seconds(settle_secs.max(0))).to_rfc3339();
+        let sql = if ignore_settle {
+            "SELECT local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at, open_writers
              FROM dirty_markers
-             WHERE closed_at IS NOT NULL AND closed_at <= ?1
+             WHERE open_writers = 0 AND closed_at IS NOT NULL
+             ORDER BY closed_at ASC"
+        } else {
+            "SELECT local_id, working_path, base_head_revision, base_checksum, fsynced_at, closed_at, open_writers
+             FROM dirty_markers
+             WHERE open_writers = 0 AND closed_at IS NOT NULL AND closed_at <= ?1
              ORDER BY closed_at ASC"
         };
         let mut stmt = self.conn().prepare(sql)?;
-        let mut rows = if force_all {
+        let mut rows = if ignore_settle {
             stmt.query([])?
         } else {
             stmt.query(params![cutoff])?
@@ -1012,6 +1192,7 @@ impl ReplicaDb {
                 base_checksum: r.get(3)?,
                 fsynced_at: parse_rfc3339(&fsynced),
                 closed_at: closed.as_deref().map(parse_rfc3339),
+                open_writers: r.get(6)?,
             });
         }
         Ok(out)
@@ -1032,7 +1213,32 @@ impl ReplicaDb {
         settle_secs: i64,
         expected_fsynced_at: DateTime<Utc>,
     ) -> Result<i64> {
-        let now = Utc::now();
+        self.commit_generation_and_queue_upload_at(
+            local_id,
+            blob_id,
+            rel_path,
+            size,
+            sha256,
+            base,
+            settle_secs,
+            expected_fsynced_at,
+            Utc::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_generation_and_queue_upload_at(
+        &mut self,
+        local_id: LocalItemId,
+        blob_id: &str,
+        rel_path: &str,
+        size: u64,
+        sha256: &str,
+        base: &ContentVersion,
+        settle_secs: i64,
+        expected_fsynced_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
         let now_str = now.to_rfc3339();
         let not_before = (now + Duration::seconds(settle_secs.max(0))).to_rfc3339();
         let expected_fsynced_str = expected_fsynced_at.to_rfc3339();
@@ -1134,9 +1340,10 @@ impl ReplicaDb {
             upsert_upload_content_op_tx(&tx, local_id.0, next_gen, &not_before, &now_str)?;
         }
 
-        // Only clear the dirty marker if no newer fsync arrived concurrently during snapshotting!
+        // Only clear the dirty marker if no newer fsync or reopen arrived concurrently!
         tx.execute(
-            "DELETE FROM dirty_markers WHERE local_id = ?1 AND fsynced_at = ?2",
+            "DELETE FROM dirty_markers
+             WHERE local_id = ?1 AND fsynced_at = ?2 AND open_writers = 0",
             params![local_id.0, expected_fsynced_str],
         )?;
 
@@ -1155,20 +1362,43 @@ impl ReplicaDb {
     }
 
     pub fn list_pending_operations(&self, ignore_settle: bool) -> Result<Vec<OperationRow>> {
-        let now_str = Utc::now().to_rfc3339();
+        self.list_pending_operations_at(Utc::now(), ignore_settle)
+    }
+
+    /// Lists outbound operations ready to run at `now`.
+    ///
+    /// **SKIPS** any operation whose item currently has `dirty_markers.open_writers > 0` so
+    /// slow saves (> settle window) NEVER upload an empty temp file before close+rename!
+    pub fn list_pending_operations_at(
+        &self,
+        now: DateTime<Utc>,
+        ignore_settle: bool,
+    ) -> Result<Vec<OperationRow>> {
+        let now_str = now.to_rfc3339();
         let sql = if ignore_settle {
-            "SELECT op_id, op_type, local_id, origin_parent_id, origin_name, target_parent_id, target_name,
-                    depends_on, generation, not_before, pregenerated_remote_id, resumable_session_uri,
-                    attempts, next_retry_at, last_error
-             FROM operations
-             ORDER BY created_at ASC"
+            "SELECT o.op_id, o.op_type, o.local_id, o.origin_parent_id, o.origin_name,
+                    o.target_parent_id, o.target_name, o.depends_on, o.generation, o.not_before,
+                    o.pregenerated_remote_id, o.conflict_pregenerated_id, o.resumable_session_uri,
+                    o.attempts, o.next_retry_at, o.last_error
+             FROM operations o
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM dirty_markers dm
+                 WHERE dm.local_id = o.local_id AND dm.open_writers > 0
+             )
+             ORDER BY o.created_at ASC"
         } else {
-            "SELECT op_id, op_type, local_id, origin_parent_id, origin_name, target_parent_id, target_name,
-                    depends_on, generation, not_before, pregenerated_remote_id, resumable_session_uri,
-                    attempts, next_retry_at, last_error
-             FROM operations
-             WHERE not_before <= ?1 AND (next_retry_at IS NULL OR next_retry_at <= ?1)
-             ORDER BY created_at ASC"
+            "SELECT o.op_id, o.op_type, o.local_id, o.origin_parent_id, o.origin_name,
+                    o.target_parent_id, o.target_name, o.depends_on, o.generation, o.not_before,
+                    o.pregenerated_remote_id, o.conflict_pregenerated_id, o.resumable_session_uri,
+                    o.attempts, o.next_retry_at, o.last_error
+             FROM operations o
+             WHERE o.not_before <= ?1
+               AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM dirty_markers dm
+                   WHERE dm.local_id = o.local_id AND dm.open_writers > 0
+               )
+             ORDER BY o.created_at ASC"
         };
         let mut stmt = self.conn().prepare(sql)?;
         let mut rows = if ignore_settle {
@@ -1179,7 +1409,7 @@ impl ReplicaDb {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let not_before: String = r.get(9)?;
-            let next_retry: Option<String> = r.get(13)?;
+            let next_retry: Option<String> = r.get(14)?;
             out.push(OperationRow {
                 op_id: r.get(0)?,
                 op_type: r.get(1)?,
@@ -1192,10 +1422,11 @@ impl ReplicaDb {
                 generation: r.get(8)?,
                 not_before: parse_rfc3339(&not_before),
                 pregenerated_remote_id: r.get(10)?,
-                resumable_session_uri: r.get(11)?,
-                attempts: r.get(12)?,
+                conflict_pregenerated_id: r.get(11)?,
+                resumable_session_uri: r.get(12)?,
+                attempts: r.get(13)?,
                 next_retry_at: next_retry.as_deref().map(parse_rfc3339),
-                last_error: r.get(14)?,
+                last_error: r.get(15)?,
             });
         }
         Ok(out)

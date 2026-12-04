@@ -593,7 +593,7 @@ async fn run_seeded_write_simulation(seed: u64, steps: usize) {
                     .unwrap(),
                 );
                 worker.cleanup_orphaned_staging();
-                let _ = worker.snapshot_ready_dirty_files(true);
+                let _ = worker.recover_crashed_dirty_files();
             }
             // 12: Run upload pass.
             12 => {
@@ -796,5 +796,295 @@ fn pick_local_file_dirent(
 async fn seeded_write_simulator_satisfies_all_section_9_invariants_across_16_seeds() {
     for seed in 1..=16u64 {
         run_seeded_write_simulation(seed * 7919, 50).await;
+    }
+}
+
+/// Virtual-clock open-handle simulator with a real 3-second settle window, open write handles
+/// spanning multiple ticks and time-advancement steps, slow temp-then-rename saves, reopen-before-
+/// snapshot, `sync --wait` mid-write, and Invariant 9:
+/// **Every uploaded generation equals the file at some `close` or `fsync` (NEVER a torn mid-write).**
+async fn run_virtual_clock_simulation(seed: u64, steps: usize) {
+    use chrono::{Duration, Utc};
+    use oxdrive_core::coalesce::{DEFAULT_SETTLE_SECS, is_ephemeral_name};
+    use oxdrive_core::model::ContentVersion;
+    use oxdrive_core::uploader::UploadWorker;
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("replica.sqlite");
+    let blobs_dir = tmp.path().join("blobs");
+    let staging_dir = tmp.path().join("staging");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let fake = Arc::new(FakeDrive::new("vclock-sim@example.com"));
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut vnow = Utc::now();
+
+    let mut allowed_shas: BTreeSet<String> = BTreeSet::new();
+    let mut forbidden_torn_shas: BTreeSet<String> = BTreeSet::new();
+    let mut established_ids: HashMap<LocalItemId, String> = HashMap::new();
+
+    for i in 0..3 {
+        let body = format!("vclock-seed-{seed}-{i}");
+        allowed_shas.insert(hex::encode(Sha256::digest(body.as_bytes())));
+        let f = fake.seed_file(
+            None,
+            format!("target-{i}.txt"),
+            "text/plain",
+            vec![fake.root_id().to_string()],
+            Bytes::from(body),
+            false,
+        );
+        let _ = f;
+    }
+
+    let db = Arc::new(Mutex::new(ReplicaDb::open(&db_path).unwrap()));
+    let sync = SyncEngine::new(fake.clone(), db.clone(), "default");
+    let worker = Arc::new(
+        UploadWorker::new(
+            fake.clone(),
+            db.clone(),
+            blobs_dir,
+            staging_dir,
+            DEFAULT_SETTLE_SECS,
+        )
+        .unwrap(),
+    );
+    sync.sync_once().await.unwrap();
+    {
+        let g = db.lock().unwrap();
+        for d in g.list_dirents(LocalItemId::ROOT).unwrap() {
+            if let Some(rid) = d.item.remote_file_id {
+                established_ids.insert(d.item.local_id, rid);
+            }
+        }
+    }
+
+    struct OpenHandleSim {
+        local_id: LocalItemId,
+        work_path: std::path::PathBuf,
+        temp_for_target: Option<(String, String)>, // (tmp_name, target_name) for slow atomic save!
+        base: ContentVersion,
+    }
+
+    let mut open_handles: Vec<OpenHandleSim> = Vec::new();
+    let mut counter = 0usize;
+
+    for step in 0..steps {
+        let action = rng.gen_range(0..9);
+        match action {
+            // 0: Advance virtual clock (+1s..+6s) — may exceed 3s settle window while handles are open!
+            0 => {
+                let delta = rng.gen_range(1..=6);
+                vnow += Duration::seconds(delta);
+            }
+            // 1: Start a slow atomic temp-then-rename save (stays open across multiple clock ticks!).
+            1 => {
+                let target_idx = rng.gen_range(0..3);
+                let target_name = format!("target-{target_idx}.txt");
+                counter += 1;
+                let tmp_name = format!(".{target_name}.slowtmp-{counter}");
+                let mut g = db.lock().unwrap();
+                if let Ok(item) = g.local_create_file_at(
+                    "default",
+                    LocalItemId::ROOT,
+                    &tmp_name,
+                    DEFAULT_SETTLE_SECS,
+                    vnow,
+                ) {
+                    let wp = work_dir.join(format!("vc-{}", item.local_id.0));
+                    let torn = format!("TORN-OPEN-{seed}-{step}-{counter}");
+                    std::fs::write(&wp, torn.as_bytes()).unwrap();
+                    forbidden_torn_shas.insert(hex::encode(Sha256::digest(torn.as_bytes())));
+                    g.mark_open_for_write_at(
+                        item.local_id,
+                        wp.to_str().unwrap(),
+                        &ContentVersion::default(),
+                        vnow,
+                    )
+                    .unwrap();
+                    open_handles.push(OpenHandleSim {
+                        local_id: item.local_id,
+                        work_path: wp,
+                        temp_for_target: Some((tmp_name, target_name)),
+                        base: ContentVersion::default(),
+                    });
+                }
+            }
+            // 2: Open an existing established file in-place for writing (reopening even if closed!).
+            2 => {
+                let target_idx = rng.gen_range(0..3);
+                let target_name = format!("target-{target_idx}.txt");
+                let mut g = db.lock().unwrap();
+                if let Ok(Some(item)) = g.resolve_path(&format!("/{target_name}")) {
+                    let wp = work_dir.join(format!("vc-{}", item.local_id.0));
+                    let torn = format!("TORN-INPLACE-{seed}-{step}-{counter}");
+                    counter += 1;
+                    std::fs::write(&wp, torn.as_bytes()).unwrap();
+                    forbidden_torn_shas.insert(hex::encode(Sha256::digest(torn.as_bytes())));
+                    let base = item.content_version();
+                    g.mark_open_for_write_at(item.local_id, wp.to_str().unwrap(), &base, vnow)
+                        .unwrap();
+                    open_handles.push(OpenHandleSim {
+                        local_id: item.local_id,
+                        work_path: wp,
+                        temp_for_target: None,
+                        base,
+                    });
+                }
+            }
+            // 3: Write another torn mid-write chunk to an already-open handle (NO fsync/close!).
+            3 => {
+                if !open_handles.is_empty() {
+                    let idx = rng.gen_range(0..open_handles.len());
+                    counter += 1;
+                    let torn = format!("TORN-MIDWRITE-{seed}-{step}-{counter}");
+                    std::fs::write(&open_handles[idx].work_path, torn.as_bytes()).unwrap();
+                    forbidden_torn_shas.insert(hex::encode(Sha256::digest(torn.as_bytes())));
+                }
+            }
+            // 4..=5: Finish writing an open handle cleanly (fsync + close + optional atomic rename!).
+            4..=5 => {
+                if !open_handles.is_empty() {
+                    let idx = rng.gen_range(0..open_handles.len());
+                    let h = open_handles.swap_remove(idx);
+                    counter += 1;
+                    let final_bytes = format!("CLEAN-CLOSED-{seed}-{step}-{counter}");
+                    let sha = hex::encode(Sha256::digest(final_bytes.as_bytes()));
+                    allowed_shas.insert(sha.clone());
+                    forbidden_torn_shas.remove(&sha);
+                    std::fs::write(&h.work_path, final_bytes.as_bytes()).unwrap();
+
+                    let mut g = db.lock().unwrap();
+                    if g.get_item(h.local_id).unwrap().is_some() {
+                        g.mark_dirty_fsync_at(
+                            h.local_id,
+                            h.work_path.to_str().unwrap(),
+                            &h.base,
+                            final_bytes.len() as u64,
+                            vnow,
+                        )
+                        .unwrap();
+                        g.mark_dirty_closed_at(
+                            h.local_id,
+                            final_bytes.len() as u64,
+                            DEFAULT_SETTLE_SECS,
+                            vnow,
+                        )
+                        .unwrap();
+                        if let Some((tmp_name, target_name)) = h.temp_for_target {
+                            let _ = g.local_rename_at(
+                                LocalItemId::ROOT,
+                                &tmp_name,
+                                LocalItemId::ROOT,
+                                &target_name,
+                                DEFAULT_SETTLE_SECS,
+                                vnow,
+                            );
+                        }
+                    }
+                }
+            }
+            // 6: Background uploader tick with real 3s settle window!
+            6 => {
+                let _ = worker.drain_once_at(vnow, false).await;
+            }
+            // 7: Explicit `oxdrive sync --wait` (`ignore_settle = true`) while handles may be open!
+            7 => {
+                let _ = worker.drain_once_at(vnow, true).await;
+            }
+            // 8: Poll remote changes.
+            _ => {
+                let _ = sync.sync_once().await;
+            }
+        }
+    }
+
+    // Close all remaining open handles cleanly, advance past settle window, and drain!
+    for h in open_handles {
+        counter += 1;
+        let final_bytes = format!("CLEAN-FINAL-{seed}-{counter}");
+        let sha = hex::encode(Sha256::digest(final_bytes.as_bytes()));
+        allowed_shas.insert(sha.clone());
+        forbidden_torn_shas.remove(&sha);
+        std::fs::write(&h.work_path, final_bytes.as_bytes()).unwrap();
+        let mut g = db.lock().unwrap();
+        if g.get_item(h.local_id).unwrap().is_some() {
+            g.mark_dirty_fsync_at(
+                h.local_id,
+                h.work_path.to_str().unwrap(),
+                &h.base,
+                final_bytes.len() as u64,
+                vnow,
+            )
+            .unwrap();
+            g.mark_dirty_closed_at(
+                h.local_id,
+                final_bytes.len() as u64,
+                DEFAULT_SETTLE_SECS,
+                vnow,
+            )
+            .unwrap();
+            if let Some((tmp_name, target_name)) = h.temp_for_target {
+                let _ = g.local_rename_at(
+                    LocalItemId::ROOT,
+                    &tmp_name,
+                    LocalItemId::ROOT,
+                    &target_name,
+                    DEFAULT_SETTLE_SECS,
+                    vnow,
+                );
+            }
+        }
+    }
+    vnow += Duration::seconds(DEFAULT_SETTLE_SECS + 5);
+    for _ in 0..8 {
+        worker.drain_until_idle_at(vnow, 10).await.unwrap();
+        sync.sync_once().await.unwrap();
+    }
+
+    // Invariant 9: ZERO torn mid-write bytes ever reached Drive!
+    let all_remote_shas = fake.all_revision_shas();
+    for torn in &forbidden_torn_shas {
+        assert!(
+            !all_remote_shas.contains(torn),
+            "seed {seed}: INVARIANT 9 VIOLATED! Torn mid-write SHA {torn} was uploaded to Drive!"
+        );
+    }
+    for uploaded_sha in &all_remote_shas {
+        // Every non-empty uploaded revision must come from a clean seed/close/fsync state!
+        let empty_sha = hex::encode(Sha256::digest(b""));
+        assert!(
+            allowed_shas.contains(uploaded_sha) || uploaded_sha == &empty_sha,
+            "seed {seed}: INVARIANT 9 VIOLATED! Unexpected revision SHA {uploaded_sha} on Drive!"
+        );
+    }
+
+    // Invariant 3 & 4: ALL 3 established files kept their EXACT original Drive IDs,
+    // and ZERO stray `.slowtmp-*` or ephemeral files ever appeared on Drive!
+    let live = fake.snapshot_live_files();
+    for (lid, orig_rid) in &established_ids {
+        assert!(
+            live.contains_key(orig_rid),
+            "seed {seed}: INVARIANT 3 VIOLATED! Established item {lid} lost Drive ID {orig_rid}! live={:?}",
+            live.values()
+                .map(|(f, _)| (&f.id, &f.name))
+                .collect::<Vec<_>>()
+        );
+    }
+    for (rid, (f, _)) in &live {
+        assert!(
+            !f.name.contains(".slowtmp-") && !is_ephemeral_name(&f.name),
+            "seed {seed}: INVARIANT 4 VIOLATED! Stray temp file {} ({rid}) appeared on Drive!",
+            f.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn seeded_virtual_clock_open_handles_satisfy_invariants_1_to_9_across_16_seeds() {
+    for seed in 1..=16u64 {
+        run_virtual_clock_simulation(seed * 6151, 60).await;
     }
 }

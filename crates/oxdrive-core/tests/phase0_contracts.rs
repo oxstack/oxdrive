@@ -99,7 +99,7 @@ async fn smoke_probe_against_wiremock_http_client() {
     assert_eq!(report.shared_drives_discovered, 1);
     assert_eq!(report.my_drive_sample_count, 1);
     assert_eq!(report.shared_with_me_sample_count, 1);
-    assert_eq!(report.db_schema_version, 5);
+    assert_eq!(report.db_schema_version, 6);
     assert_eq!(report.db_accounts, 1);
 
     let acct = db.get_account("default").unwrap().unwrap();
@@ -381,6 +381,7 @@ async fn drive_client_retries_429_and_503_and_streams_upload_from_file() {
                 name: "streamed.bin".into(),
                 mime_type: Some("application/octet-stream".into()),
                 parents: Vec::new(),
+                modified_time: None,
             },
             "application/octet-stream",
             oxdrive_core::drive::UploadPayload::File(file_path),

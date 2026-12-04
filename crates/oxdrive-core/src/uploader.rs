@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -15,10 +15,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::coalesce::DEFAULT_SETTLE_SECS;
+use crate::coalesce::{DEFAULT_SETTLE_SECS, WorkingFileLocks};
 use crate::db::{OperationRow, ReplicaDb};
 use crate::drive::{
-    CreateFileMetadata, DriveApi, FileWithEtag, UpdateFileMetadata, UploadOutcome, UploadPayload,
+    CreateFileMetadata, DriveApi, FileWithEtag, ResumableStatus, UpdateFileMetadata, UploadOutcome,
+    UploadPayload,
 };
 use crate::error::{CoreError, Result};
 use crate::model::{ContentVersion, LocalItemId, PinPolicy};
@@ -53,6 +54,7 @@ pub struct UploadWorker {
     blobs_dir: PathBuf,
     staging_dir: PathBuf,
     settle_secs: i64,
+    working_locks: Arc<WorkingFileLocks>,
     wake: Notify,
     failpoint: Mutex<Option<CrashFailpoint>>,
 }
@@ -65,6 +67,24 @@ impl UploadWorker {
         staging_dir: PathBuf,
         settle_secs: i64,
     ) -> Result<Self> {
+        Self::with_working_locks(
+            drive,
+            db,
+            blobs_dir,
+            staging_dir,
+            settle_secs,
+            Arc::new(WorkingFileLocks::new()),
+        )
+    }
+
+    pub fn with_working_locks(
+        drive: Arc<dyn DriveApi>,
+        db: Arc<Mutex<ReplicaDb>>,
+        blobs_dir: PathBuf,
+        staging_dir: PathBuf,
+        settle_secs: i64,
+        working_locks: Arc<WorkingFileLocks>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&blobs_dir)?;
         std::fs::create_dir_all(&staging_dir)?;
         Ok(Self {
@@ -73,9 +93,14 @@ impl UploadWorker {
             blobs_dir,
             staging_dir,
             settle_secs: settle_secs.max(0),
+            working_locks,
             wake: Notify::new(),
             failpoint: Mutex::new(None),
         })
+    }
+
+    pub fn working_locks(&self) -> Arc<WorkingFileLocks> {
+        Arc::clone(&self.working_locks)
     }
 
     pub fn notify(&self) {
@@ -115,25 +140,66 @@ impl UploadWorker {
         removed
     }
 
+    /// Startup crash recovery ONLY (must run before any FUSE writer handles are open):
+    /// resets leftover `open_writers` counters from a prior daemon crash and snapshots every
+    /// `fsync`ed dirty working file into an immutable generation.
+    pub fn recover_crashed_dirty_files(&self) -> Result<usize> {
+        {
+            let mut db = self.db.lock().unwrap();
+            db.recover_crashed_dirty_markers()?;
+        }
+        self.snapshot_ready_dirty_files_at(Utc::now(), true)
+    }
+
     /// Snapshots ready dirty working files into immutable generations following the strict
     /// crash-safe commit order (DESIGN.md Section 3):
-    /// 1. Reflink (`FICLONE` where supported) or copy working file into staging & `fsync` snapshot.
-    /// 2. Atomic same-filesystem `rename` into `blobs/<shard>/<blob_id>`.
-    /// 3. `fsync` blob shard directory.
+    /// 1. Acquire per-item `WorkingFileLocks` lock and re-verify `open_writers == 0` (preventing
+    ///    torn mid-write snapshots even under concurrent reopen or `sync --wait`!).
+    /// 2. Reflink (`FICLONE` where supported) or copy working file into staging & `fsync` snapshot.
+    /// 3. Atomic same-filesystem `rename` into `blobs/<shard>/<blob_id>` + `fsync` parent dir.
     /// 4. Commit blob + generation + upload op + clear matching dirty marker in one SQLite WAL tx.
-    ///
-    /// Pass `force_all = true` on daemon startup (crash recovery) or `oxdrive sync --wait`.
-    pub fn snapshot_ready_dirty_files(&self, force_all: bool) -> Result<usize> {
+    pub fn snapshot_ready_dirty_files(&self, ignore_settle: bool) -> Result<usize> {
+        self.snapshot_ready_dirty_files_at(Utc::now(), ignore_settle)
+    }
+
+    pub fn snapshot_ready_dirty_files_at(
+        &self,
+        now: DateTime<Utc>,
+        ignore_settle: bool,
+    ) -> Result<usize> {
         let ready = {
             let db = self.db.lock().unwrap();
-            db.list_ready_dirty_markers(self.settle_secs, force_all)?
+            db.list_ready_dirty_markers_at(now, self.settle_secs, ignore_settle)?
         };
+        let cutoff = now - ChronoDuration::seconds(self.settle_secs.max(0));
         let mut count = 0usize;
         for marker in ready {
-            let src_path = Path::new(&marker.working_path);
+            // Hold the per-item working-file lock across re-verification + copy so a concurrent
+            // reopen-for-write can NEVER produce a torn snapshot!
+            let item_lock = self.working_locks.lock_for(marker.local_id);
+            let _work_guard = item_lock.lock().unwrap();
+
+            let fresh = {
+                let db = self.db.lock().unwrap();
+                db.get_dirty_marker(marker.local_id)?
+            };
+            let Some(fresh) = fresh else {
+                continue;
+            };
+            if fresh.open_writers > 0 {
+                continue;
+            }
+            let Some(closed_at) = fresh.closed_at else {
+                continue;
+            };
+            if !ignore_settle && closed_at > cutoff {
+                continue;
+            }
+
+            let src_path = Path::new(&fresh.working_path);
             if !src_path.exists() {
                 warn!(
-                    local_id = marker.local_id.0,
+                    local_id = fresh.local_id.0,
                     path = %src_path.display(),
                     "dirty working file missing on disk; skipping snapshot"
                 );
@@ -142,21 +208,22 @@ impl UploadWorker {
 
             let (blob_id, rel_path, size, sha256) = self.snapshot_file_to_blob(src_path)?;
             let base_ver = ContentVersion {
-                head_revision_id: marker.base_head_revision.clone(),
-                checksum: marker.base_checksum.clone(),
+                head_revision_id: fresh.base_head_revision.clone(),
+                checksum: fresh.base_checksum.clone(),
             };
 
-            let settle = if force_all { 0 } else { self.settle_secs };
+            let settle = if ignore_settle { 0 } else { self.settle_secs };
             let mut db = self.db.lock().unwrap();
-            db.commit_generation_and_queue_upload(
-                marker.local_id,
+            db.commit_generation_and_queue_upload_at(
+                fresh.local_id,
                 &blob_id,
                 &rel_path,
                 size,
                 &sha256,
                 &base_ver,
                 settle,
-                marker.fsynced_at,
+                fresh.fsynced_at,
+                now,
             )?;
             count += 1;
         }
@@ -204,16 +271,25 @@ impl UploadWorker {
     }
 
     /// Runs one full upload pass: snapshots ready dirty files, then executes all ready operations.
-    /// Pass `ignore_settle = true` for `oxdrive sync --wait` to flush immediately.
+    /// Pass `ignore_settle = true` for `oxdrive sync --wait` to flush closed files immediately
+    /// (still skipping any files currently open for write!).
     pub async fn drain_once(&self, ignore_settle: bool) -> Result<UploadPassStats> {
+        self.drain_once_at(Utc::now(), ignore_settle).await
+    }
+
+    pub async fn drain_once_at(
+        &self,
+        now: DateTime<Utc>,
+        ignore_settle: bool,
+    ) -> Result<UploadPassStats> {
         let mut stats = UploadPassStats {
-            snapshotted: self.snapshot_ready_dirty_files(ignore_settle)?,
+            snapshotted: self.snapshot_ready_dirty_files_at(now, ignore_settle)?,
             ..Default::default()
         };
 
         let ops = {
             let db = self.db.lock().unwrap();
-            db.list_pending_operations(ignore_settle)?
+            db.list_pending_operations_at(now, ignore_settle)?
         };
 
         for op in ops {
@@ -234,7 +310,7 @@ impl UploadWorker {
                         error = %e,
                         "outbound operation failed; scheduling retry"
                     );
-                    self.record_retry(&op, &e.to_string())?;
+                    self.record_retry_at(&op, &e.to_string(), now)?;
                     stats.failed += 1;
                 }
             }
@@ -242,12 +318,20 @@ impl UploadWorker {
         Ok(stats)
     }
 
-    /// Drains until the outbound queue and dirty markers are empty or no further progress can be
-    /// made (used by `oxdrive sync --wait` and simulator convergence checks).
+    /// Drains until the outbound queue and closed dirty markers are empty or no further progress
+    /// can be made (used by `oxdrive sync --wait` and simulator convergence checks).
     pub async fn drain_until_idle(&self, max_rounds: usize) -> Result<UploadPassStats> {
+        self.drain_until_idle_at(Utc::now(), max_rounds).await
+    }
+
+    pub async fn drain_until_idle_at(
+        &self,
+        now: DateTime<Utc>,
+        max_rounds: usize,
+    ) -> Result<UploadPassStats> {
         let mut total = UploadPassStats::default();
         for _ in 0..max_rounds {
-            let pass = self.drain_once(true).await?;
+            let pass = self.drain_once_at(now, true).await?;
             total.snapshotted += pass.snapshotted;
             total.uploaded += pass.uploaded;
             total.conflicts += pass.conflicts;
@@ -276,8 +360,8 @@ impl UploadWorker {
             if cleaned > 0 {
                 info!(cleaned, "cleaned orphaned generation staging files");
             }
-            // Startup crash recovery: snapshot any dirty markers left behind by a prior crash!
-            match self.snapshot_ready_dirty_files(true) {
+            // Startup crash recovery ONLY: snapshot any dirty markers left behind by a prior crash!
+            match self.recover_crashed_dirty_files() {
                 Ok(recovered) if recovered > 0 => {
                     info!(
                         recovered,
@@ -405,6 +489,7 @@ impl UploadWorker {
                 name,
                 mime_type: Some("application/vnd.google-apps.folder".into()),
                 parents: parent_remote.into_iter().collect(),
+                modified_time: item.modified_time,
             })
             .await?;
 
@@ -479,6 +564,7 @@ impl UploadWorker {
                     name,
                     mime_type: Some(item.mime_type),
                     parents: parent_remote.into_iter().collect(),
+                    modified_time: item.modified_time,
                 },
                 "application/octet-stream",
                 payload,
@@ -664,82 +750,143 @@ impl UploadWorker {
                 .await;
         }
 
-        // Step (b): Stream-upload immutable generation blob via resumable upload.
-        let session_uri = match self
-            .drive
-            .initiate_update_resumable(
-                &remote_id,
-                &UpdateFileMetadata::default(),
-                "application/octet-stream",
-                gen_meta.size,
-                None,
-            )
-            .await
-        {
-            Ok(Ok(uri)) => uri,
-            Ok(Err(CoreError::Conflict { reason, .. })) => {
-                return self
-                    .upload_local_conflict_copy(
-                        op,
-                        &item,
-                        &item_path,
-                        gen_num,
-                        &gen_meta,
-                        &blob_path,
-                        &remote_now,
-                        &reason,
-                    )
-                    .await;
-            }
-            Err(CoreError::DriveApi {
-                status: 403 | 404,
-                message,
-            }) => {
-                return self
-                    .rescue_revoked_upload(
-                        op,
-                        &item,
-                        &item_path,
-                        gen_num,
-                        &gen_meta,
-                        &blob_path,
-                        &format!("remote access revoked during upload initiation: {message}"),
-                    )
-                    .await;
-            }
-            Ok(Err(e)) | Err(e) => return Err(e),
-        };
+        // Step (b): Resume an existing resumable session URI from its last confirmed byte offset
+        // if present, or initiate a fresh resumable upload preserving `modified_time`.
+        let mut resume_session: Option<(String, u64)> = None;
+        let mut already_committed: Option<FileWithEtag> = None;
 
-        self.db.lock().unwrap().conn_mut().execute(
-            "UPDATE operations SET resumable_session_uri = ?2, updated_at = ?3 WHERE op_id = ?1",
-            params![op.op_id, session_uri, Utc::now().to_rfc3339()],
-        )?;
+        if let Some(existing_uri) = op.resumable_session_uri.as_deref() {
+            match self
+                .drive
+                .query_resumable_upload_status(existing_uri, gen_meta.size)
+                .await
+            {
+                Ok(ResumableStatus::Completed(file)) => {
+                    already_committed = Some(*file);
+                }
+                Ok(ResumableStatus::Incomplete { next_offset }) => {
+                    resume_session = Some((existing_uri.to_string(), next_offset));
+                }
+                Ok(ResumableStatus::Expired) => {
+                    self.db.lock().unwrap().conn_mut().execute(
+                        "UPDATE operations SET resumable_session_uri = NULL WHERE op_id = ?1",
+                        params![op.op_id],
+                    )?;
+                }
+                Err(e) => {
+                    debug!(error = %e, "resumable status query failed; starting fresh session");
+                }
+            }
+        }
 
-        let committed = match self
-            .drive
-            .commit_resumable_upload(
-                &session_uri,
-                "application/octet-stream",
-                UploadPayload::File(blob_path.clone()),
-                None,
-            )
-            .await?
-        {
-            UploadOutcome::Committed(f) => *f,
-            UploadOutcome::PreconditionFailed { body, .. } => {
-                let latest = self.drive.get_file(&remote_id).await?;
-                return self
-                    .upload_local_conflict_copy(
-                        op,
-                        &item,
-                        &item_path,
-                        gen_num,
-                        &gen_meta,
-                        &blob_path,
-                        &latest,
-                        &format!("upload precondition failed (412): {body}"),
-                    )
-                    .await;
+        let committed = if let Some(done) = already_committed {
+            done
+        } else {
+            let (session_uri, start_offset) = match resume_session {
+                Some(pair) => pair,
+                None => {
+                    let uri = match self
+                        .drive
+                        .initiate_update_resumable(
+                            &remote_id,
+                            &UpdateFileMetadata {
+                                modified_time: item.modified_time,
+                                ..Default::default()
+                            },
+                            "application/octet-stream",
+                            gen_meta.size,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(Ok(uri)) => uri,
+                        Ok(Err(CoreError::Conflict { reason, .. })) => {
+                            return self
+                                .upload_local_conflict_copy(
+                                    op,
+                                    &item,
+                                    &item_path,
+                                    gen_num,
+                                    &gen_meta,
+                                    &blob_path,
+                                    &remote_now,
+                                    &reason,
+                                )
+                                .await;
+                        }
+                        Err(CoreError::DriveApi {
+                            status: 403 | 404,
+                            message,
+                        }) => {
+                            return self
+                                .rescue_revoked_upload(
+                                    op,
+                                    &item,
+                                    &item_path,
+                                    gen_num,
+                                    &gen_meta,
+                                    &blob_path,
+                                    &format!(
+                                        "remote access revoked during upload initiation: {message}"
+                                    ),
+                                )
+                                .await;
+                        }
+                        Ok(Err(e)) | Err(e) => return Err(e),
+                    };
+                    self.db.lock().unwrap().conn_mut().execute(
+                        "UPDATE operations SET resumable_session_uri = ?2, updated_at = ?3 WHERE op_id = ?1",
+                        params![op.op_id, uri, Utc::now().to_rfc3339()],
+                    )?;
+                    (uri, 0u64)
+                }
+            };
+
+            match self
+                .drive
+                .commit_resumable_upload_from_offset(
+                    &session_uri,
+                    "application/octet-stream",
+                    UploadPayload::File(blob_path.clone()),
+                    start_offset,
+                    gen_meta.size,
+                    None,
+                )
+                .await
+            {
+                Ok(UploadOutcome::Committed(f)) => *f,
+                Ok(UploadOutcome::PreconditionFailed { body, .. }) => {
+                    let latest = self.drive.get_file(&remote_id).await?;
+                    return self
+                        .upload_local_conflict_copy(
+                            op,
+                            &item,
+                            &item_path,
+                            gen_num,
+                            &gen_meta,
+                            &blob_path,
+                            &latest,
+                            &format!("upload precondition failed (412): {body}"),
+                        )
+                        .await;
+                }
+                Err(CoreError::DriveApi {
+                    status: 403 | 404,
+                    message,
+                }) => {
+                    return self
+                        .rescue_revoked_upload(
+                            op,
+                            &item,
+                            &item_path,
+                            gen_num,
+                            &gen_meta,
+                            &blob_path,
+                            &format!("remote access revoked during upload commit: {message}"),
+                        )
+                        .await;
+                }
+                Err(e) => return Err(e),
             }
         };
 
@@ -773,6 +920,59 @@ impl UploadWorker {
         })
     }
 
+    async fn ensure_conflict_pregenerated_id(&self, op: &OperationRow) -> Result<(String, bool)> {
+        if let Some(id) = &op.conflict_pregenerated_id {
+            return Ok((id.clone(), true));
+        }
+        let generated = self.drive.generate_ids(1).await?;
+        let id = generated
+            .ids
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::DriveApi {
+                status: 200,
+                message: "files.generateIds returned empty list".into(),
+            })?;
+        self.db.lock().unwrap().conn_mut().execute(
+            "UPDATE operations SET conflict_pregenerated_id = ?2, updated_at = ?3 WHERE op_id = ?1",
+            params![op.op_id, id, Utc::now().to_rfc3339()],
+        )?;
+        Ok((id, false))
+    }
+
+    async fn create_conflict_copy_idempotent(
+        &self,
+        op: &OperationRow,
+        copy_name: String,
+        mime_type: String,
+        parents: Vec<String>,
+        modified_time: Option<DateTime<Utc>>,
+        blob_path: &Path,
+    ) -> Result<FileWithEtag> {
+        let (conflict_id, already_had_id) = self.ensure_conflict_pregenerated_id(op).await?;
+        if already_had_id {
+            match self.drive.get_file(&conflict_id).await {
+                Ok(existing) => return Ok(existing),
+                Err(CoreError::NotFound(_)) => {}
+                Err(CoreError::DriveApi { status: 404, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.drive
+            .create_file_resumable(
+                &CreateFileMetadata {
+                    id: Some(conflict_id),
+                    name: copy_name,
+                    mime_type: Some(mime_type),
+                    parents,
+                    modified_time,
+                },
+                "application/octet-stream",
+                UploadPayload::File(blob_path.to_path_buf()),
+            )
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn upload_local_conflict_copy(
         &self,
@@ -796,16 +996,13 @@ impl UploadWorker {
             .collect();
 
         let copy = self
-            .drive
-            .create_file_resumable(
-                &CreateFileMetadata {
-                    id: None,
-                    name: copy_name,
-                    mime_type: Some(item.mime_type.clone()),
-                    parents,
-                },
-                "application/octet-stream",
-                UploadPayload::File(blob_path.to_path_buf()),
+            .create_conflict_copy_idempotent(
+                op,
+                copy_name,
+                item.mime_type.clone(),
+                parents,
+                item.modified_time,
+                blob_path,
             )
             .await?;
 
@@ -889,16 +1086,13 @@ impl UploadWorker {
         };
         let copy_name = conflict_copy_name(&item.raw_name, "revoked conflict");
         let copy = self
-            .drive
-            .create_file_resumable(
-                &CreateFileMetadata {
-                    id: None,
-                    name: copy_name,
-                    mime_type: Some(item.mime_type.clone()),
-                    parents: my_drive_root_remote.into_iter().collect(),
-                },
-                "application/octet-stream",
-                UploadPayload::File(blob_path.to_path_buf()),
+            .create_conflict_copy_idempotent(
+                op,
+                copy_name,
+                item.mime_type.clone(),
+                my_drive_root_remote.into_iter().collect(),
+                item.modified_time,
+                blob_path,
             )
             .await?;
 
@@ -944,16 +1138,22 @@ impl UploadWorker {
         }
         let rev_list = self.drive.list_revisions(remote_id).await?;
         let base_idx = rev_list.revisions.iter().position(|r| r.id == base_r);
-        let our_idx = rev_list.revisions.iter().position(|r| r.id == our_r);
-        let (Some(bi), Some(oi)) = (base_idx, our_idx) else {
+        let Some(oi) = rev_list.revisions.iter().position(|r| r.id == our_r) else {
             return Ok(false);
         };
-        if oi <= bi + 1 {
-            return Ok(false);
-        }
+        // If `base_r` is present, recover every revision strictly between `base_r` and `our_r`.
+        // If `base_r` was pruned by Drive (not in list!) AND there is a prior revision before
+        // `our_r`, conservatively recover `revisions[oi - 1]` so a concurrent write can never
+        // slip through silently!
+        let to_recover: &[crate::drive::DriveRevision] = match base_idx {
+            Some(bi) if oi > bi + 1 => &rev_list.revisions[(bi + 1)..oi],
+            Some(_) => return Ok(false),
+            None if oi > 0 => &rev_list.revisions[(oi - 1)..oi],
+            None => return Ok(false),
+        };
 
         let mut recovered_any = false;
-        for inter_rev in &rev_list.revisions[(bi + 1)..oi] {
+        for inter_rev in to_recover {
             let (blob_id, blob_path) = self
                 .download_revision_to_blob(remote_id, &inter_rev.id)
                 .await?;
@@ -968,6 +1168,7 @@ impl UploadWorker {
                         name: copy_name,
                         mime_type: Some(item.mime_type.clone()),
                         parents,
+                        modified_time: None,
                     },
                     "application/octet-stream",
                     UploadPayload::File(blob_path),
@@ -1075,18 +1276,25 @@ impl UploadWorker {
                 status: 403,
                 message,
             }) => {
+                // Revert local namespace back to authoritative remote state so local view never
+                // stays permanently diverged from Drive!
+                let remote_truth = self.drive.get_file(&remote_id).await.ok();
                 let mut db = self.db.lock().unwrap();
                 let path = db
                     .item_virtual_path(op.local_id)
                     .unwrap_or_else(|_| format!("/{}", item.raw_name));
                 db.conn_mut()
                     .execute("DELETE FROM operations WHERE op_id = ?1", params![op.op_id])?;
+                if let Some(truth) = remote_truth {
+                    let _ = db.upsert_remote_batch(&item.account_id, &[truth.file], None, true);
+                    let _ = db.reconcile_dirents_for_items(&item.account_id, &[op.local_id]);
+                }
                 db.record_conflict(
                     op.local_id,
                     &path,
                     None,
                     None,
-                    &format!("rename denied by Drive (403): {message}"),
+                    &format!("rename denied by Drive (403); reverted to remote state: {message}"),
                 )?;
                 return Ok(OpOutcome::ConflictRecorded);
             }
@@ -1138,18 +1346,24 @@ impl UploadWorker {
                 status: 403,
                 message,
             }) => {
+                // Revert local trashed state back to authoritative remote state!
+                let remote_truth = self.drive.get_file(&remote_id).await.ok();
                 let mut db = self.db.lock().unwrap();
                 let path = db
                     .item_virtual_path(op.local_id)
                     .unwrap_or_else(|_| format!("/{}", item.raw_name));
                 db.conn_mut()
                     .execute("DELETE FROM operations WHERE op_id = ?1", params![op.op_id])?;
+                if let Some(truth) = remote_truth {
+                    let _ = db.upsert_remote_batch(&item.account_id, &[truth.file], None, true);
+                    let _ = db.reconcile_dirents_for_items(&item.account_id, &[op.local_id]);
+                }
                 db.record_conflict(
                     op.local_id,
                     &path,
                     None,
                     None,
-                    &format!("trash denied by Drive (403): {message}"),
+                    &format!("trash denied by Drive (403); reverted to remote state: {message}"),
                 )?;
                 return Ok(OpOutcome::ConflictRecorded);
             }
@@ -1450,10 +1664,9 @@ impl UploadWorker {
         Ok(())
     }
 
-    fn record_retry(&self, op: &OperationRow, err_msg: &str) -> Result<()> {
+    fn record_retry_at(&self, op: &OperationRow, err_msg: &str, now: DateTime<Utc>) -> Result<()> {
         let attempts = op.attempts + 1;
         let backoff_secs = (5i64 * (1i64 << attempts.min(6))).min(300);
-        let now = Utc::now();
         let next_retry = (now + ChronoDuration::seconds(backoff_secs)).to_rfc3339();
         self.db.lock().unwrap().conn_mut().execute(
             "UPDATE operations SET attempts = ?2, next_retry_at = ?3, last_error = ?4, updated_at = ?5 WHERE op_id = ?1",

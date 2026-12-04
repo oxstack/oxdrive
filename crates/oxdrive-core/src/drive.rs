@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, LOCATION, RANGE, RETRY_AFTER,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MATCH, LOCATION, RANGE,
+    RETRY_AFTER,
 };
 use reqwest::{Body, Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,25 @@ impl UploadPayload {
                 let file = tokio::fs::File::open(&path).await?;
                 let len = file.metadata().await?.len();
                 Ok((Body::from(file), len))
+            }
+        }
+    }
+
+    pub async fn into_body_from_offset(self, offset: u64) -> Result<(Body, u64)> {
+        match self {
+            Self::Bytes(b) => {
+                let start = (offset as usize).min(b.len());
+                let slice = b[start..].to_vec();
+                let len = slice.len() as u64;
+                Ok((Body::from(slice), len))
+            }
+            Self::File(path) => {
+                use tokio::io::{AsyncSeekExt, SeekFrom};
+                let mut file = tokio::fs::File::open(&path).await?;
+                let total = file.metadata().await?.len();
+                let start = offset.min(total);
+                file.seek(SeekFrom::Start(start)).await?;
+                Ok((Body::from(file), total - start))
             }
         }
     }
@@ -308,6 +328,8 @@ pub struct CreateFileMetadata {
     pub mime_type: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parents: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_time: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -319,6 +341,18 @@ pub struct UpdateFileMetadata {
     pub mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trashed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_time: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResumableStatus {
+    /// Upload already finalized on Drive (200/201).
+    Completed(Box<FileWithEtag>),
+    /// Server confirmed bytes `0..next_offset` (`308 Resume Incomplete`).
+    Incomplete { next_offset: u64 },
+    /// Upload session expired or unknown (`404`/`410`).
+    Expired,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +416,20 @@ pub trait DriveApi: Send + Sync {
         session_uri: &str,
         content_type: &str,
         payload: UploadPayload,
+        if_match: Option<&str>,
+    ) -> Result<UploadOutcome>;
+    async fn query_resumable_upload_status(
+        &self,
+        session_uri: &str,
+        total_len: u64,
+    ) -> Result<ResumableStatus>;
+    async fn commit_resumable_upload_from_offset(
+        &self,
+        session_uri: &str,
+        content_type: &str,
+        payload: UploadPayload,
+        offset: u64,
+        total_len: u64,
         if_match: Option<&str>,
     ) -> Result<UploadOutcome>;
     async fn trash_file(&self, file_id: &str) -> Result<FileWithEtag>;
@@ -634,21 +682,43 @@ impl DriveClient {
         Ok(rx)
     }
 
+    /// Paginates through ALL pages of `revisions.list` so interleaved-revision detection never
+    /// misses revisions past page 1.
     pub async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse> {
-        let mut url = Url::parse(&format!("{}/files/{file_id}/revisions", self.api_base))?;
-        url.query_pairs_mut().append_pair(
-            "fields",
-            "nextPageToken,revisions(id,mimeType,modifiedTime,md5Checksum,size)",
-        );
+        let mut all_revisions = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut url = Url::parse(&format!("{}/files/{file_id}/revisions", self.api_base))?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair(
+                    "fields",
+                    "nextPageToken,revisions(id,mimeType,modifiedTime,md5Checksum,size)",
+                )
+                .append_pair("pageSize", "1000");
+                if let Some(tok) = &page_token {
+                    q.append_pair("pageToken", tok);
+                }
+            }
 
-        let resp = self
-            .send_with_retry(|| {
-                self.http
-                    .get(url.clone())
-                    .header(AUTHORIZATION, self.bearer())
-            })
-            .await?;
-        parse_json_response(resp).await
+            let resp = self
+                .send_with_retry(|| {
+                    self.http
+                        .get(url.clone())
+                        .header(AUTHORIZATION, self.bearer())
+                })
+                .await?;
+            let page: RevisionListResponse = parse_json_response(resp).await?;
+            all_revisions.extend(page.revisions);
+            page_token = page.next_page_token;
+            if page_token.is_none() {
+                break;
+            }
+        }
+        Ok(RevisionListResponse {
+            revisions: all_revisions,
+            next_page_token: None,
+        })
     }
 
     pub async fn download_revision_stream(
@@ -925,6 +995,88 @@ impl DriveClient {
         Ok(UploadOutcome::Committed(Box::new(committed)))
     }
 
+    /// Queries an active Google Drive resumable upload session (`Content-Range: bytes */<total>`)
+    /// so interrupted uploads resume from the last confirmed byte instead of restarting from 0.
+    pub async fn query_resumable_upload_status(
+        &self,
+        session_uri: &str,
+        total_len: u64,
+    ) -> Result<ResumableStatus> {
+        let resp = self
+            .send_with_retry(|| {
+                self.http
+                    .put(session_uri)
+                    .header(AUTHORIZATION, self.bearer())
+                    .header(CONTENT_LENGTH, "0")
+                    .header(CONTENT_RANGE, format!("bytes */{total_len}"))
+            })
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 308 {
+            let next_offset = resp
+                .headers()
+                .get(RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_committed_range_end)
+                .map(|last| last.saturating_add(1))
+                .unwrap_or(0);
+            return Ok(ResumableStatus::Incomplete { next_offset });
+        }
+        if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+            return Ok(ResumableStatus::Expired);
+        }
+        if status.is_success() {
+            let committed = parse_file_with_etag(resp).await?;
+            return Ok(ResumableStatus::Completed(Box::new(committed)));
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(CoreError::DriveApi {
+            status: status.as_u16(),
+            message: body,
+        })
+    }
+
+    /// Resumes streaming a file/byte payload from byte `offset` using `Content-Range`.
+    pub async fn commit_resumable_upload_from_offset(
+        &self,
+        session_uri: &str,
+        content_type: &str,
+        payload: UploadPayload,
+        offset: u64,
+        total_len: u64,
+        if_match: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        if offset == 0 {
+            return self
+                .commit_resumable_upload(session_uri, content_type, payload, if_match)
+                .await;
+        }
+        let (body, remaining_len) = payload.into_body_from_offset(offset).await?;
+        let end_inclusive = total_len.saturating_sub(1);
+        let mut req = self
+            .stream_http
+            .put(session_uri)
+            .header(AUTHORIZATION, self.bearer())
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, remaining_len.to_string())
+            .header(
+                CONTENT_RANGE,
+                format!("bytes {offset}-{end_inclusive}/{total_len}"),
+            )
+            .body(body);
+        if let Some(etag) = if_match {
+            req = req.header(IF_MATCH, etag);
+        }
+        let resp = req.send().await?;
+        if resp.status() == StatusCode::PRECONDITION_FAILED {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Ok(UploadOutcome::PreconditionFailed { status, body });
+        }
+        let committed = parse_file_with_etag(resp).await?;
+        Ok(UploadOutcome::Committed(Box::new(committed)))
+    }
+
     pub async fn create_file_resumable(
         &self,
         metadata: &CreateFileMetadata,
@@ -1100,6 +1252,35 @@ impl DriveApi for DriveClient {
             .await
     }
 
+    async fn query_resumable_upload_status(
+        &self,
+        session_uri: &str,
+        total_len: u64,
+    ) -> Result<ResumableStatus> {
+        self.query_resumable_upload_status(session_uri, total_len)
+            .await
+    }
+
+    async fn commit_resumable_upload_from_offset(
+        &self,
+        session_uri: &str,
+        content_type: &str,
+        payload: UploadPayload,
+        offset: u64,
+        total_len: u64,
+        if_match: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        self.commit_resumable_upload_from_offset(
+            session_uri,
+            content_type,
+            payload,
+            offset,
+            total_len,
+            if_match,
+        )
+        .await
+    }
+
     async fn trash_file(&self, file_id: &str) -> Result<FileWithEtag> {
         self.trash_file(file_id).await
     }
@@ -1107,6 +1288,12 @@ impl DriveApi for DriveClient {
     async fn delete_file_permanent(&self, file_id: &str) -> Result<()> {
         self.delete_file_permanent(file_id).await
     }
+}
+
+fn parse_committed_range_end(hdr: &str) -> Option<u64> {
+    let range = hdr.strip_prefix("bytes=")?;
+    let (_, end_str) = range.split_once('-')?;
+    end_str.trim().parse::<u64>().ok()
 }
 
 fn parse_retry_after(resp: &Response) -> Option<Duration> {

@@ -127,6 +127,7 @@ pub async fn run_concurrency_probe(client: &dyn DriveApi) -> Result<ConcurrencyP
                 name: probe_name,
                 mime_type: Some("text/plain".into()),
                 parents: Vec::new(),
+                modified_time: None,
             },
             "text/plain",
             UploadPayload::Bytes(b"v1-initial-body\n".to_vec()),

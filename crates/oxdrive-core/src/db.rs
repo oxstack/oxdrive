@@ -213,6 +213,14 @@ CREATE TABLE IF NOT EXISTS shortcut_targets (
 );
 "#;
 
+/// Phase 3/4 hardening migration: open-writer tracking in `dirty_markers` (prevents premature
+/// `create_file` uploads on slow saves and torn mid-write snapshots) + pre-generated ID storage
+/// for idempotent conflict-copy uploads.
+const MIGRATION_V6: &str = r#"
+ALTER TABLE dirty_markers ADD COLUMN open_writers INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE operations ADD COLUMN conflict_pregenerated_id TEXT;
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRow {
     pub account_id: String,
@@ -281,6 +289,7 @@ pub struct DirtyMarkerRow {
     pub base_checksum: Option<String>,
     pub fsynced_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
+    pub open_writers: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +316,7 @@ pub struct OperationRow {
     pub generation: Option<i64>,
     pub not_before: DateTime<Utc>,
     pub pregenerated_remote_id: Option<String>,
+    pub conflict_pregenerated_id: Option<String>,
     pub resumable_session_uri: Option<String>,
     pub attempts: i64,
     pub next_retry_at: Option<DateTime<Utc>>,
@@ -404,6 +414,7 @@ impl ReplicaDb {
             (3, MIGRATION_V3),
             (4, MIGRATION_V4),
             (5, MIGRATION_V5),
+            (6, MIGRATION_V6),
         ];
         for &(version, sql) in migrations {
             let applied: Option<i64> = self

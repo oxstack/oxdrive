@@ -9,8 +9,9 @@ use sha2::{Digest, Sha256};
 use crate::drive::{
     AboutResponse, AboutUser, ChangeItem, ChangeListResponse, CreateFileMetadata, DriveApi,
     DriveCapabilitiesDto, DriveFile, DriveListResponse, DriveRevision, FileListResponse,
-    FileWithEtag, GeneratedIdsResponse, ListFilesParams, RevisionListResponse, SharedDrive,
-    ShortcutDetailsDto, StorageQuota, UpdateFileMetadata, UploadOutcome, UploadPayload,
+    FileWithEtag, GeneratedIdsResponse, ListFilesParams, ResumableStatus, RevisionListResponse,
+    SharedDrive, ShortcutDetailsDto, StorageQuota, UpdateFileMetadata, UploadOutcome,
+    UploadPayload,
 };
 use crate::error::{CoreError, Result};
 
@@ -52,6 +53,9 @@ pub struct FaultConfig {
     pub duplicate_next_changes: bool,
     /// Reverse/reorder change items on the next `list_changes` response.
     pub reorder_next_changes: bool,
+    /// Simulate an interrupted resumable upload that accepts only `N` bytes into the session
+    /// buffer and returns a transient 503 so the client can resume from byte `N`!
+    pub interrupt_upload_after_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +72,8 @@ struct StoredEntry {
 struct PendingSession {
     file_id: String,
     metadata: UpdateFileMetadata,
+    received: Vec<u8>,
+    completed: Option<FileWithEtag>,
 }
 
 struct FakeDriveState {
@@ -470,6 +476,17 @@ impl FakeDrive {
             s.drive_changes.get_mut(&did).unwrap().push(ch);
         } else {
             s.changes.push(ch);
+        }
+    }
+
+    /// Simulates Google Drive pruning the oldest revision of `file_id` (to test pruned-base
+    /// revision conflict detection!).
+    pub fn prune_oldest_revision(&self, file_id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(entry) = s.files.get_mut(file_id)
+            && entry.revisions.len() > 1
+        {
+            entry.revisions.remove(0);
         }
     }
 
@@ -1220,6 +1237,18 @@ impl DriveApi for FakeDrive {
             .files
             .get_mut(file_id)
             .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        if metadata.name.is_some()
+            && entry
+                .file
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| !c.can_rename)
+        {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("canRename denied for {file_id}"),
+            });
+        }
         if let Some(name) = &metadata.name {
             entry.file.name = name.clone();
         }
@@ -1309,6 +1338,12 @@ impl DriveApi for FakeDrive {
             Bytes::from(bytes),
             false,
         );
+        if let Some(mt) = metadata.modified_time {
+            let mut s = self.state.lock().unwrap();
+            if let Some(entry) = s.files.get_mut(&file.id) {
+                entry.file.modified_time = Some(mt);
+            }
+        }
         if lose_resp {
             return Err(CoreError::DriveApi {
                 status: 504,
@@ -1344,9 +1379,72 @@ impl DriveApi for FakeDrive {
             PendingSession {
                 file_id: file_id.to_string(),
                 metadata: metadata.clone(),
+                received: Vec::new(),
+                completed: None,
             },
         );
         Ok(Ok(uri))
+    }
+
+    async fn query_resumable_upload_status(
+        &self,
+        session_uri: &str,
+        _total_len: u64,
+    ) -> Result<ResumableStatus> {
+        let s = self.state.lock().unwrap();
+        let Some(sess) = s.sessions.get(session_uri) else {
+            return Ok(ResumableStatus::Expired);
+        };
+        if let Some(done) = &sess.completed {
+            return Ok(ResumableStatus::Completed(Box::new(done.clone())));
+        }
+        Ok(ResumableStatus::Incomplete {
+            next_offset: sess.received.len() as u64,
+        })
+    }
+
+    async fn commit_resumable_upload_from_offset(
+        &self,
+        session_uri: &str,
+        content_type: &str,
+        payload: UploadPayload,
+        offset: u64,
+        _total_len: u64,
+        if_match: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        let all_bytes = payload.read_all_bytes()?;
+        let start = (offset as usize).min(all_bytes.len());
+        let remaining = &all_bytes[start..];
+
+        let to_commit: Vec<u8> = {
+            let mut s = self.state.lock().unwrap();
+            if let Some(cut) = s.faults.interrupt_upload_after_bytes.take() {
+                if let Some(sess) = s.sessions.get_mut(session_uri) {
+                    let take = cut.min(remaining.len());
+                    sess.received.extend_from_slice(&remaining[..take]);
+                }
+                return Err(CoreError::DriveApi {
+                    status: 503,
+                    message: format!("injected partial upload interrupt after {cut} bytes"),
+                });
+            }
+            if offset > 0
+                && let Some(sess) = s.sessions.get_mut(session_uri)
+            {
+                sess.received.truncate(start);
+                sess.received.extend_from_slice(remaining);
+                std::mem::take(&mut sess.received)
+            } else {
+                all_bytes
+            }
+        };
+        self.commit_resumable_upload(
+            session_uri,
+            content_type,
+            UploadPayload::Bytes(to_commit),
+            if_match,
+        )
+        .await
     }
 
     async fn commit_resumable_upload(
@@ -1466,7 +1564,7 @@ impl DriveApi for FakeDrive {
         entry.file.sha256_checksum = Some(sha256);
         entry.file.version = Some(next_ver.to_string());
         entry.file.head_revision_id = Some(rev_id.clone());
-        entry.file.modified_time = Some(now);
+        entry.file.modified_time = Some(session.metadata.modified_time.unwrap_or(now));
         entry.etag = format!("\"{}-v{next_ver}\"", session.file_id);
         entry.revisions.push((
             DriveRevision {
@@ -1524,6 +1622,17 @@ impl DriveApi for FakeDrive {
             .files
             .get_mut(file_id)
             .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        if entry
+            .file
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| !c.can_trash)
+        {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("canTrash denied for {file_id}"),
+            });
+        }
         entry.file.trashed = true;
         let res = FileWithEtag {
             file: entry.file.clone(),

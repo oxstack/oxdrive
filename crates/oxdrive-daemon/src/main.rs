@@ -14,7 +14,7 @@ use oxdrive_core::db::ReplicaDb;
 use oxdrive_core::drive::{
     AboutResponse, ChangeListResponse, CreateFileMetadata, DriveApi, DriveClient,
     DriveListResponse, FileListResponse, FileWithEtag, GeneratedIdsResponse, ListFilesParams,
-    RevisionListResponse, UpdateFileMetadata, UploadOutcome, UploadPayload,
+    ResumableStatus, RevisionListResponse, UpdateFileMetadata, UploadOutcome, UploadPayload,
 };
 use oxdrive_core::hydrator::HydrationWorker;
 use oxdrive_core::model::{LocalChangeEvent, PinPolicy};
@@ -184,6 +184,37 @@ impl DriveApi for RefreshingDrive {
         self.client()
             .await?
             .commit_resumable_upload(session_uri, content_type, payload, if_match)
+            .await
+    }
+    async fn query_resumable_upload_status(
+        &self,
+        session_uri: &str,
+        total_len: u64,
+    ) -> oxdrive_core::Result<ResumableStatus> {
+        self.client()
+            .await?
+            .query_resumable_upload_status(session_uri, total_len)
+            .await
+    }
+    async fn commit_resumable_upload_from_offset(
+        &self,
+        session_uri: &str,
+        content_type: &str,
+        payload: UploadPayload,
+        offset: u64,
+        total_len: u64,
+        if_match: Option<&str>,
+    ) -> oxdrive_core::Result<UploadOutcome> {
+        self.client()
+            .await?
+            .commit_resumable_upload_from_offset(
+                session_uri,
+                content_type,
+                payload,
+                offset,
+                total_len,
+                if_match,
+            )
             .await
     }
     async fn trash_file(&self, file_id: &str) -> oxdrive_core::Result<FileWithEtag> {
