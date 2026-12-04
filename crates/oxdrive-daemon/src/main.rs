@@ -13,7 +13,7 @@ use oxdrive_core::db::ReplicaDb;
 use oxdrive_core::drive::{
     AboutResponse, ChangeListResponse, CreateFileMetadata, DriveApi, DriveClient,
     DriveListResponse, FileListResponse, FileWithEtag, GeneratedIdsResponse, ListFilesParams,
-    RevisionListResponse, UpdateFileMetadata, UploadOutcome,
+    RevisionListResponse, UpdateFileMetadata, UploadOutcome, UploadPayload,
 };
 use oxdrive_core::hydrator::HydrationWorker;
 use oxdrive_core::model::{LocalChangeEvent, PinPolicy};
@@ -75,6 +75,17 @@ impl DriveApi for RefreshingDrive {
     async fn download_file(&self, file_id: &str) -> oxdrive_core::Result<Bytes> {
         self.client().await?.download_file(file_id).await
     }
+    async fn download_range(
+        &self,
+        file_id: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> oxdrive_core::Result<Bytes> {
+        self.client()
+            .await?
+            .download_range(file_id, start, end_inclusive)
+            .await
+    }
     async fn download_stream(
         &self,
         file_id: &str,
@@ -110,7 +121,7 @@ impl DriveApi for RefreshingDrive {
         &self,
         metadata: &CreateFileMetadata,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
     ) -> oxdrive_core::Result<FileWithEtag> {
         self.client()
             .await?
@@ -122,7 +133,7 @@ impl DriveApi for RefreshingDrive {
         file_id: &str,
         metadata: &UpdateFileMetadata,
         content_type: &str,
-        content_len: usize,
+        content_len: u64,
         if_match: Option<&str>,
     ) -> oxdrive_core::Result<oxdrive_core::Result<String>> {
         self.client()
@@ -134,7 +145,7 @@ impl DriveApi for RefreshingDrive {
         &self,
         session_uri: &str,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
         if_match: Option<&str>,
     ) -> oxdrive_core::Result<UploadOutcome> {
         self.client()
@@ -265,6 +276,8 @@ async fn main() -> Result<()> {
     });
 
     let db = Arc::new(Mutex::new(ReplicaDb::open(&paths.db_file())?));
+    // Dedicated read-only WAL connection for FUSE3 so lookups never contend with the writer mutex.
+    let vfs_read_db = Arc::new(Mutex::new(ReplicaDb::open_readonly(&paths.db_file())?));
     let cache = Arc::new(HydrationCache::with_limits(
         Arc::clone(&drive),
         Arc::clone(&db),
@@ -298,31 +311,13 @@ async fn main() -> Result<()> {
         durable_tx,
     });
 
-    // Initial gap-free bootstrap or cursor resume before mounting.
-    match sync.sync_once().await {
-        Ok(outcome) => {
-            info!(
-                crawled = outcome.crawled_items,
-                changes = outcome.applied_changes,
-                "initial sync finished"
-            );
-            *ctx.state.write().await = SyncState::Idle;
-        }
-        Err(e) => {
-            warn!(error = %e, "initial sync failed; continuing with existing local replica");
-            *ctx.state.write().await = SyncState::Offline;
-        }
-    }
-
-    // Spawn bounded background hydration worker for pinned folders/files.
-    let hydrator_task = Arc::clone(&hydrator).spawn_loop();
-    hydrator.notify();
-
+    // Mount FUSE3 and start IPC server BEFORE initial sync so `oxdrive status` is live
+    // immediately even during a long first crawl!
     #[cfg(target_os = "linux")]
     let mounted_fs = {
         let m = oxdrive_vfs::readonly::spawn_readonly_mount(
             &mount_path,
-            Arc::clone(&db),
+            Arc::clone(&vfs_read_db),
             Arc::clone(&cache),
             tokio::runtime::Handle::current(),
             oxdrive_vfs::readonly::HydrationPolicy::default(),
@@ -333,6 +328,7 @@ async fn main() -> Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     let mounted_fs: Option<()> = {
+        let _ = &vfs_read_db;
         warn!("FUSE3 mount is only active on Linux in Phase 1");
         None
     };
@@ -370,13 +366,39 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Background incremental Changes poller.
+    // Spawn bounded background hydration worker for pinned folders/files.
+    let hydrator_task = Arc::clone(&hydrator).spawn_loop();
+
+    // Background initial sync + incremental Changes poller.
     let poll_ctx = Arc::clone(&ctx);
     let poll_interval = Duration::from_secs(cfg.poll_interval_secs.max(5));
     #[cfg(target_os = "linux")]
     let poll_notifier = mounted_fs.as_ref().map(|m| m.notifier());
 
     let poll_task = tokio::spawn(async move {
+        // Run initial bootstrap or cursor resume immediately while IPC & mount are already live.
+        match poll_ctx.sync.sync_once().await {
+            Ok(outcome) => {
+                info!(
+                    crawled = outcome.crawled_items,
+                    changes = outcome.applied_changes,
+                    "initial sync finished"
+                );
+                #[cfg(target_os = "linux")]
+                if let Some(ref notifier) = poll_notifier {
+                    for id in &outcome.invalidated_items {
+                        let _ = notifier.inval_inode(id.as_u64(), 0, 0);
+                    }
+                }
+                poll_ctx.hydrator.notify();
+                *poll_ctx.state.write().await = SyncState::Idle;
+            }
+            Err(e) => {
+                warn!(error = %e, "initial sync failed; continuing with existing local replica");
+                *poll_ctx.state.write().await = SyncState::Offline;
+            }
+        }
+
         let mut ticker = tokio::time::interval(poll_interval);
         ticker.tick().await;
         loop {

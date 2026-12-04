@@ -1,17 +1,31 @@
-//! Phase 1 read-only Linux FUSE3 adapter (`ReadOnlyDriveFs`).
+//! Phase 1/2 read-only Linux FUSE3 adapter (`ReadOnlyDriveFs`).
 //!
-//! Serves all metadata (`lookup`, `getattr`, `readdir`) strictly from SQLite with zero
-//! body downloads, reports `st_blocks = 0` for unhydrated files, enforces caller-based
-//! hydration policy against thumbnailers/indexers, synthesizes `.gdoc` launchers in memory,
-//! and streams binary file reads progressively via `HydrationCache`.
+//! Hardened properties:
+//! - Metadata (`lookup`, `getattr`, `readdir`) runs against a dedicated read-only SQLite WAL
+//!   connection with zero body downloads (never blocks behind the daemon's writer lock).
+//! - `read()` spawns onto the Tokio runtime and returns immediately so one slow download
+//!   never freezes `ls`/`stat` on the rest of the mount.
+//! - Unhydrated files report `st_blocks = 0`.
+//! - Sniff budget (128 KiB head or tail): small header sniffs and seek-to-end trailer reads
+//!   (zip/mp4/PDF) are served via direct HTTP Range requests without kicking off a full download.
+//!   Only sustained reads escalate to progressive whole-file hydration, and closing the last
+//!   unpinned reader cancels an in-flight download.
+//! - Caller policy inspects full `/proc/<pid>/cmdline` basename (avoiding Linux's 15-char
+//!   `/proc/<pid>/comm` truncation) with 15-char `comm` fallback.
 
 use std::collections::HashSet;
+use std::path::Path;
+
+/// Threshold (128 KiB) for serving head sniffs or tail trailer seeks via direct HTTP Range
+/// requests without starting a full-file download.
+pub const SNIFF_BUDGET_BYTES: u64 = 128 * 1024;
 
 /// Caller-based hydration policy (DESIGN.md Section 3).
 /// Prevents file-manager thumbnailers and desktop indexers from downloading online-only files.
 #[derive(Debug, Clone)]
 pub struct HydrationPolicy {
-    denied_comms: HashSet<String>,
+    denied_names: HashSet<String>,
+    denied_comm15: HashSet<String>,
 }
 
 impl Default for HydrationPolicy {
@@ -32,34 +46,82 @@ impl Default for HydrationPolicy {
             "evince-thumbnailer",
             "gsf-office-thumbnailer",
         ];
-        Self {
-            denied_comms: defaults.into_iter().map(String::from).collect(),
-        }
+        Self::with_denied_names(defaults.into_iter().map(String::from))
     }
 }
 
 impl HydrationPolicy {
-    pub fn with_denied_comms(comms: impl IntoIterator<Item = String>) -> Self {
+    pub fn with_denied_names(names: impl IntoIterator<Item = String>) -> Self {
+        let mut denied_names = HashSet::new();
+        let mut denied_comm15 = HashSet::new();
+        for name in names {
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() {
+                let comm15: String = trimmed.chars().take(15).collect();
+                denied_comm15.insert(comm15);
+                denied_names.insert(trimmed);
+            }
+        }
         Self {
-            denied_comms: comms.into_iter().collect(),
+            denied_names,
+            denied_comm15,
         }
     }
 
-    pub fn is_comm_denied(&self, comm: &str) -> bool {
-        self.denied_comms.contains(comm.trim())
+    /// Matches either the full executable basename (`/proc/<pid>/cmdline` argv[0]) OR
+    /// Linux's 15-character truncated `/proc/<pid>/comm`.
+    pub fn is_process_name_denied(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        self.denied_names.contains(trimmed) || self.denied_comm15.contains(trimmed)
     }
 
     #[cfg(target_os = "linux")]
     pub fn is_pid_denied(&self, pid: u32) -> bool {
+        if let Some(argv0) = read_proc_argv0_basename(pid)
+            && self.is_process_name_denied(&argv0)
+        {
+            return true;
+        }
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .ok()
-            .is_some_and(|comm| self.is_comm_denied(&comm))
+            .is_some_and(|comm| self.is_process_name_denied(&comm))
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn is_pid_denied(&self, _pid: u32) -> bool {
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_argv0_basename(pid: u32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let first = raw.split(|&b| b == 0).next()?;
+    let s = std::str::from_utf8(first).ok()?;
+    let base = Path::new(s).file_name()?.to_str()?;
+    Some(base.to_string())
+}
+
+/// Decides whether a read on an unhydrated file should be served via direct HTTP Range
+/// without escalating to full-file hydration.
+pub fn should_use_range_read(
+    total_size: Option<u64>,
+    offset: u64,
+    len: usize,
+    prior_range_reads: u32,
+) -> bool {
+    let Some(total) = total_size else {
+        return false;
+    };
+    // Small files (< sniff budget) are cheaper to hydrate whole on first read.
+    if total <= SNIFF_BUDGET_BYTES {
+        return false;
+    }
+    let end = offset.saturating_add(len as u64);
+    let is_head_sniff = prior_range_reads < 2 && end <= SNIFF_BUDGET_BYTES;
+    let is_tail_seek =
+        (len as u64) <= SNIFF_BUDGET_BYTES && offset >= total.saturating_sub(SNIFF_BUDGET_BYTES);
+    is_head_sniff || is_tail_seek
 }
 
 #[cfg(target_os = "linux")]
@@ -71,7 +133,7 @@ mod linux {
     use std::ffi::OsStr;
     use std::path::Path;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -86,7 +148,7 @@ mod linux {
     use tokio::runtime::Handle;
     use tracing::{debug, info, warn};
 
-    use super::HydrationPolicy;
+    use super::{HydrationPolicy, should_use_range_read};
 
     const METADATA_TTL: Duration = Duration::from_secs(2);
 
@@ -94,12 +156,13 @@ mod linux {
         Launcher(Vec<u8>),
         Binary {
             item: Box<ItemRecord>,
-            reader: Mutex<Option<Arc<ProgressiveReadHandle>>>,
+            range_reads: AtomicU32,
+            reader: tokio::sync::Mutex<Option<Arc<ProgressiveReadHandle>>>,
         },
     }
 
     pub struct ReadOnlyDriveFs {
-        db: Arc<Mutex<ReplicaDb>>,
+        read_db: Arc<Mutex<ReplicaDb>>,
         cache: Arc<HydrationCache>,
         rt: Handle,
         policy: HydrationPolicy,
@@ -111,14 +174,14 @@ mod linux {
 
     impl ReadOnlyDriveFs {
         pub fn new(
-            db: Arc<Mutex<ReplicaDb>>,
+            read_db: Arc<Mutex<ReplicaDb>>,
             cache: Arc<HydrationCache>,
             rt: Handle,
             policy: HydrationPolicy,
         ) -> Self {
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
             Self {
-                db,
+                read_db,
                 cache,
                 rt,
                 policy,
@@ -147,7 +210,14 @@ mod linux {
                 }
                 ItemKind::File | ItemKind::Shortcut => {
                     let size = item.size.unwrap_or(0);
-                    let hydrated = self.cache.is_hydrated(item).unwrap_or(false);
+                    let hydrated = self
+                        .read_db
+                        .lock()
+                        .unwrap()
+                        .find_cached_blob(item.local_id, &item.content_version())
+                        .ok()
+                        .flatten()
+                        .is_some();
                     // Unhydrated files report st_blocks = 0 (DESIGN.md Section 3).
                     let blocks = if hydrated { size.div_ceil(512) } else { 0 };
                     (FileType::RegularFile, 0o444, 1, size, blocks)
@@ -181,7 +251,7 @@ mod linux {
                 return;
             };
             let entry = {
-                let db = self.db.lock().unwrap();
+                let db = self.read_db.lock().unwrap();
                 db.lookup_child(LocalItemId(parent as i64), name_str)
             };
             match entry {
@@ -199,7 +269,7 @@ mod linux {
 
         fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
             let item = {
-                let db = self.db.lock().unwrap();
+                let db = self.read_db.lock().unwrap();
                 db.get_item(LocalItemId(ino as i64))
             };
             match item {
@@ -224,7 +294,7 @@ mod linux {
             mut reply: ReplyDirectory,
         ) {
             let entries = {
-                let db = self.db.lock().unwrap();
+                let db = self.read_db.lock().unwrap();
                 db.list_dirents(LocalItemId(ino as i64))
             };
             let Ok(dirents) = entries else {
@@ -263,7 +333,7 @@ mod linux {
             }
 
             let item = {
-                let db = self.db.lock().unwrap();
+                let db = self.read_db.lock().unwrap();
                 db.get_item(LocalItemId(ino as i64))
             };
             let Ok(Some(item)) = item else {
@@ -288,7 +358,8 @@ mod linux {
                     }
                     OpenFileHandle::Binary {
                         item: Box::new(item),
-                        reader: Mutex::new(None),
+                        range_reads: AtomicU32::new(0),
+                        reader: tokio::sync::Mutex::new(None),
                     }
                 }
             };
@@ -322,32 +393,74 @@ mod linux {
                 return;
             };
 
-            match handle.as_ref() {
-                OpenFileHandle::Launcher(bytes) => {
-                    let start = (offset as usize).min(bytes.len());
-                    let end = start.saturating_add(size as usize).min(bytes.len());
-                    reply.data(&bytes[start..end]);
-                }
-                OpenFileHandle::Binary { item, reader } => {
-                    // Enforce caller-based hydration policy on unhydrated files only.
-                    let already_hydrated = self.cache.is_hydrated(item).unwrap_or(false);
-                    if !already_hydrated && self.policy.is_pid_denied(req.pid()) {
-                        debug!(
-                            ino,
-                            pid = req.pid(),
-                            "denied unhydrated read for background indexer/thumbnailer"
-                        );
-                        reply.error(libc::EACCES);
-                        return;
-                    }
+            // Fast synchronous path for offline `.gdoc` launchers.
+            if let OpenFileHandle::Launcher(bytes) = handle.as_ref() {
+                let start = (offset as usize).min(bytes.len());
+                let end = start.saturating_add(size as usize).min(bytes.len());
+                reply.data(&bytes[start..end]);
+                return;
+            }
 
-                    let existing_reader = reader.lock().unwrap().clone();
-                    let active_reader = match existing_reader {
-                        Some(r) => r,
-                        None => match self.rt.block_on(self.cache.open_progressive(item)) {
-                            Ok(new_reader) => {
-                                let arc = Arc::new(new_reader);
-                                *reader.lock().unwrap() = Some(Arc::clone(&arc));
+            // Spawn binary reads onto Tokio so FUSE returns IMMEDIATELY and one slow download
+            // NEVER freezes `ls` / `stat` on the rest of the mount!
+            let pid = req.pid();
+            let cache = Arc::clone(&self.cache);
+            let policy = self.policy.clone();
+            let off_u64 = offset as u64;
+            let len_usize = size as usize;
+
+            self.rt.spawn(async move {
+                let OpenFileHandle::Binary {
+                    item,
+                    range_reads,
+                    reader,
+                } = handle.as_ref()
+                else {
+                    reply.error(libc::EIO);
+                    return;
+                };
+
+                let already_hydrated = cache.is_hydrated(item).unwrap_or(false);
+                if !already_hydrated && policy.is_pid_denied(pid) {
+                    debug!(
+                        ino,
+                        pid, "denied unhydrated read for background indexer/thumbnailer"
+                    );
+                    reply.error(libc::EACCES);
+                    return;
+                }
+
+                // If not already streaming and not hydrated, serve small head sniffs and
+                // seek-to-end trailer reads (zip/mp4/PDF) via direct Range request!
+                let has_active_stream = reader.lock().await.is_some();
+                if !already_hydrated && !has_active_stream {
+                    let prior = range_reads.load(Ordering::Relaxed);
+                    if should_use_range_read(item.size, off_u64, len_usize, prior) {
+                        range_reads.fetch_add(1, Ordering::Relaxed);
+                        match cache.read_range(item, off_u64, len_usize).await {
+                            Ok(bytes) => {
+                                reply.data(&bytes);
+                                return;
+                            }
+                            Err(e) => {
+                                warn!(ino, off_u64, len_usize, error = %e, "range read failed");
+                                reply.error(libc::EIO);
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // Escalate to progressive whole-file hydration (or hit local cache immediately).
+                let active_reader = {
+                    let mut guard = reader.lock().await;
+                    if let Some(r) = guard.as_ref() {
+                        Arc::clone(r)
+                    } else {
+                        match cache.open_progressive(item).await {
+                            Ok(new_r) => {
+                                let arc = Arc::new(new_r);
+                                *guard = Some(Arc::clone(&arc));
                                 arc
                             }
                             Err(e) => {
@@ -355,21 +468,18 @@ mod linux {
                                 reply.error(libc::EIO);
                                 return;
                             }
-                        },
-                    };
-
-                    match self
-                        .rt
-                        .block_on(active_reader.read_at(offset as u64, size as usize))
-                    {
-                        Ok(bytes) => reply.data(&bytes),
-                        Err(e) => {
-                            warn!(ino, offset, size, error = %e, "progressive read failed");
-                            reply.error(libc::EIO);
                         }
                     }
+                };
+
+                match active_reader.read_at(off_u64, len_usize).await {
+                    Ok(bytes) => reply.data(&bytes),
+                    Err(e) => {
+                        warn!(ino, offset, size, error = %e, "progressive read failed");
+                        reply.error(libc::EIO);
+                    }
                 }
-            }
+            });
         }
 
         fn release(
@@ -496,10 +606,12 @@ mod linux {
             .output();
     }
 
-    /// Spawns the Phase 1 read-only Linux FUSE3 mount in the background.
+    /// Spawns the read-only Linux FUSE3 mount in the background.
+    /// Pass a dedicated `ReplicaDb::open_readonly` connection so FUSE metadata reads never
+    /// contend with the daemon's SQLite writer mutex.
     pub fn spawn_readonly_mount(
         mount_dir: &Path,
-        db: Arc<Mutex<ReplicaDb>>,
+        read_db: Arc<Mutex<ReplicaDb>>,
         cache: Arc<HydrationCache>,
         rt: Handle,
         policy: HydrationPolicy,
@@ -507,7 +619,7 @@ mod linux {
         cleanup_stale_mount(mount_dir);
         std::fs::create_dir_all(mount_dir)?;
 
-        let fs = ReadOnlyDriveFs::new(db, cache, rt, policy);
+        let fs = ReadOnlyDriveFs::new(read_db, cache, rt, policy);
         let options = vec![
             MountOption::FSName("oxdrive".into()),
             MountOption::RO,
@@ -525,13 +637,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_hydration_policy_denies_thumbnailers_and_indexers() {
+    fn hydration_policy_matches_both_full_cmdline_and_15_char_truncated_comm() {
         let policy = HydrationPolicy::default();
-        assert!(policy.is_comm_denied("tracker-miner-fs-3\n"));
-        assert!(policy.is_comm_denied("baloo_file"));
-        assert!(policy.is_comm_denied("tumblerd"));
-        assert!(!policy.is_comm_denied("vim"));
-        assert!(!policy.is_comm_denied("code"));
-        assert!(!policy.is_comm_denied("cat"));
+        // Full names from /proc/<pid>/cmdline argv[0]
+        assert!(policy.is_process_name_denied("tracker-miner-fs-3"));
+        assert!(policy.is_process_name_denied("glycin-thumbnailer"));
+        assert!(policy.is_process_name_denied("ffmpegthumbnailer"));
+        assert!(policy.is_process_name_denied("baloo_file_extractor"));
+        // 15-character truncated names from Linux /proc/<pid>/comm (TASK_COMM_LEN - 1)
+        assert!(policy.is_process_name_denied("tracker-miner-f\n"));
+        assert!(policy.is_process_name_denied("glycin-thumbnai"));
+        assert!(policy.is_process_name_denied("ffmpegthumbnail"));
+        assert!(policy.is_process_name_denied("baloo_file_extr"));
+        // Normal interactive tools remain allowed
+        assert!(!policy.is_process_name_denied("vim"));
+        assert!(!policy.is_process_name_denied("code"));
+        assert!(!policy.is_process_name_denied("cat"));
+    }
+
+    #[test]
+    fn sniff_budget_uses_range_for_head_and_tail_of_large_files_only() {
+        let large = Some(10 * 1024 * 1024u64); // 10 MiB
+        // First two head sniffs use Range
+        assert!(should_use_range_read(large, 0, 4096, 0));
+        assert!(should_use_range_read(large, 4096, 4096, 1));
+        // Third read escalates to full progressive hydration
+        assert!(!should_use_range_read(large, 8192, 4096, 2));
+        // Seek-to-end trailer (zip/mp4/PDF) uses Range without downloading 10 MiB!
+        assert!(should_use_range_read(
+            large,
+            10 * 1024 * 1024 - 4096,
+            4096,
+            0
+        ));
+        // Middle read escalates to full hydration
+        assert!(!should_use_range_read(large, 2 * 1024 * 1024, 4096, 0));
+        // Small files (< 128 KiB) hydrate directly
+        assert!(!should_use_range_read(Some(1024), 0, 1024, 0));
     }
 }
