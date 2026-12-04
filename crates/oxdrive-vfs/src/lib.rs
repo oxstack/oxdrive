@@ -6,6 +6,7 @@
 
 pub mod readonly;
 pub mod trace;
+pub mod writable;
 
 use thiserror::Error;
 

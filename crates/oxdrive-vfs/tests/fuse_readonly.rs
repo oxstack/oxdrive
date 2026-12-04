@@ -16,6 +16,9 @@ use tempfile::tempdir;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_linux_fuse3_readonly_mount_e2e_nonblocking_and_sniff_budget() {
     if !Path::new("/dev/fuse").exists() {
+        if std::env::var("OXDRIVE_REQUIRE_FUSE_TESTS").is_ok() {
+            panic!("/dev/fuse unavailable while OXDRIVE_REQUIRE_FUSE_TESTS is set");
+        }
         eprintln!("skipping FUSE3 e2e test: /dev/fuse not available");
         return;
     }
