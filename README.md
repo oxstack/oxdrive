@@ -26,11 +26,11 @@ oxdrive/
 
 ## Roadmap Summary
 
-- **Phase 0 — Contract Spikes & Scaffolding** *(in progress)*: Cargo workspace, OAuth2 PKCE + OS keychain, Drive v3 client, all-scope SQLite schema, concurrency & safe-save contract probes.
-- **Phase 1 — Read-Only Linux Mount:** `My Drive` projection over FUSE3, gap-free crawl + Changes cursor, whole-file hydration + LRU cache, `.gdoc`/`.gsheet`/`.gslides` launchers.
+- **Phase 0 — Foundation & Op-Trace Spike** *(in progress)*: Cargo workspace, OAuth2 PKCE + OS keychain, `DriveApi` trait with real client and in-memory `FakeDrive`, recorded editor/file-manager FUSE op traces, CI.
+- **Phase 1 — Read-Only Linux Mount:** `My Drive` projection over FUSE3, gap-free crawl + Changes cursor, progressive hydration + LRU cache, caller-based hydration policy, `.gdoc`/`.gsheet`/`.gslides` launchers.
 - **Phase 2 — Selective Sync (`pin`/`unpin`):** Recursive pin policies, background hydration workers, eviction, offline reads, resumable IPC stream.
-- **Phase 3 — Writable Linux MVP:** Create, edit, atomic safe-save preserving Drive IDs, rename, mkdir, trash, durable immutable-generation upload queue, conflict recovery.
-- **Phase 4 — Shared Namespace:** Enable `Shared drives/`, `Shared with me/`, shortcuts, and per-operation capability enforcement on the Phase 1 schema.
-- **Phase 5 — macOS & GPUI App:** `oxdrive-ui` (GPUI) for Linux & macOS + native macOS Replicated File Provider adapter.
+- **Phase 3 — Writable Linux MVP:** Create, edit, editor saves preserving Drive IDs (settle window + op coalescing), rename, mkdir, trash, durable immutable-generation upload queue, revision-based conflict recovery.
+- **Phase 4 — Shared Namespace:** `Shared drives/`, `Shared with me/`, shortcuts, and per-operation capability enforcement, with tables added by migration.
+- **Phase 5 — GPUI App:** `oxdrive-ui` (GPUI) over the same IPC. macOS support is a deferred decision.
 
-See [DESIGN.md](./DESIGN.md) for the complete technical specification.
+See [DESIGN.md](./DESIGN.md) for the complete technical specification and [AGENTS.md](./AGENTS.md) for contributor and agent rules.

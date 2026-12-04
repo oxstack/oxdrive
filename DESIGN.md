@@ -2,6 +2,7 @@
 
 > Organization: `oxstack/oxdrive`
 > Model: **Durable local replica + pluggable platform filesystem adapter**
+> Revised 2026-12-04 after design review. Section 10 lists what changed and why.
 
 ---
 
@@ -10,11 +11,15 @@
 1. **Saved locally vs. confirmed by Drive are distinct states.**
    An editor `fsync` makes bytes and upload intent durable on local disk immediately (even offline). Remote confirmation is asynchronous and inspectable via `oxdrive status` or awaited explicitly via `oxdrive sync --wait`.
 2. **Core is platform-agnostic.**
-   `oxdrive-core` owns item identities, versioned content, namespace mutations, durability, pin policies, and a replayable `local_changes` log. It contains **zero** POSIX inodes, file descriptors, FUSE flags, or Apple File Provider types.
-3. **All scopes modeled from day 1.**
-   Phase 1 projects `My Drive`, while the SQLite schema and sync architecture already accommodate `Shared drives`, `Shared with me`, shortcuts, inaccessible parents, and per-operation Drive capabilities so Phase 4 requires no rewrite.
+   `oxdrive-core` owns item identities, versioned content, namespace mutations, durability, pin policies, and a replayable `local_changes` log. It contains **zero** POSIX file descriptors, FUSE flags, or Apple File Provider types.
+3. **All scopes are designed for; tables are built when their phase needs them.**
+   The model below accommodates `Shared drives`, `Shared with me`, and shortcuts, but a table is only created (by migration) in the phase that first reads or writes it. Migrations are cheap; speculative tables that no code exercises are wrong by the time they are used.
 4. **CLI first, GPUI second over one IPC contract.**
-   `oxdrive-daemon` exposes a user-private Unix domain socket with snapshot + resumable event streaming (`oxdrive-ipc`). Both `oxdrive-cli` and the future `oxdrive-ui` (GPUI on Linux & macOS) are thin clients over the same protocol.
+   `oxdrive-daemon` exposes a user-private Unix domain socket with snapshot + resumable event streaming (`oxdrive-ipc`). Both `oxdrive-cli` and the future `oxdrive-ui` are thin clients over the same protocol.
+5. **The invariants in Section 9 are the spec.**
+   Sync correctness is proven against a simulated Drive with fault injection, not against HTTP mocks. A change that cannot be expressed as an invariant plus a simulator test is not done.
+6. **Runnable end to end before broad.**
+   Each phase starts with the thinnest slice that works against a real account, then widens.
 
 ---
 
@@ -23,165 +28,250 @@
 ```text
 oxstack/oxdrive/
 ├── crates/
-│   ├── oxdrive-core/     # Auth (OAuth2 PKCE + keychain), Drive v3 client, SQLite replica,
-│   │                     # blob/staging store, sync engine, item protocol
-│   ├── oxdrive-vfs/      # Linux FUSE3 adapter (`fuser`): inodes, open handles, dirents,
+│   ├── oxdrive-core/     # Auth (OAuth2 PKCE + keychain), Drive v3 client behind a trait,
+│   │                     # SQLite replica, blob/staging store, sync engine, item protocol
+│   ├── oxdrive-vfs/      # Linux FUSE3 adapter (`fuser`): open handles, dirents,
 │   │                     # page-cache invalidation, POSIX -> core transactions
 │   ├── oxdrive-ipc/      # Versioned Unix socket protocol (commands, status snapshots,
 │   │                     # resumable event cursor)
 │   ├── oxdrive-daemon/   # Long-running service: mount, single SQLite writer, transfer
 │   │                     # scheduler, Drive feeds, IPC server
 │   ├── oxdrive-cli/      # Thin CLI client (`oxdrive`) + setup/auth/probe commands
-│   └── oxdrive-ui/       # Phase 5: GPUI app for Linux & macOS
-└── macos/                # Phase 5: Swift Replicated File Provider extension -> oxdrive-core
+│   └── oxdrive-ui/       # Phase 5: GPUI app
 ```
 
 ### Core Item Protocol (`oxdrive-core`)
 
-Platform adapters (Linux FUSE3 and future macOS File Provider) interact with `oxdrive-core` through an item-centric interface:
+Platform adapters interact with `oxdrive-core` through an item-centric interface:
 
 - `list_children(item_id)`
 - `get_item(item_id)`
-- `fetch_content(item_id, content_version)`
-- `commit_content(item_id, base_version, staged_blob)`
+- `fetch_content(item_id, content_version) -> ContentLease`
+- `commit_content(item_id, base: ContentVersion, staged_blob)`
 - `apply_namespace_op(op)`
 - `enumerate_changes(local_anchor)`
 
-All calls support cancellation and return explicit typed errors (`Conflict`, `Offline`, `PermissionDenied`, `NoSpace`, `NotFound`, `CrossScopeUnsupported`).
+Rules for this interface:
+
+- **Metadata calls are synchronous.** `list_children`, `get_item`, and `enumerate_changes` are SQLite reads that take microseconds, and `fuser` callbacks are synchronous threads. Only `fetch_content` and other network-bound calls are async and cancellable.
+- **`fetch_content` returns a lease, not a bare path.** The lease pins the blob against LRU eviction until dropped. A bare `PathBuf` races with eviction.
+- **Content versions are opaque.** `ContentVersion` wraps `(head_revision_id, checksum)`; it is never the Drive `version` integer (see Section 5.4).
+- **`LocalItemId` is an `i64`** allocated by SQLite (`AUTOINCREMENT`, never reused). It is the join key, the FUSE inode number, and the future File Provider item identifier. There is no separate inode table.
+- Typed errors: `Conflict`, `Offline`, `PermissionDenied`, `NoSpace`, `NotFound`, `CrossScopeUnsupported`.
+
+### IPC (`oxdrive-ipc`)
+
+- Framing: newline-delimited JSON, one message per line.
+- The first message on every connection is `Hello { protocol_version }`; the daemon rejects incompatible majors with a typed error.
+- Two event classes, kept apart:
+  - **Durable events** carry a `seq` from `local_changes` and are resumable with `after_seq` (state changes, conflicts, policy changes).
+  - **Ephemeral events** (`TransferProgress`) have no `seq`, are never written to SQLite, and are dropped for disconnected clients.
 
 ---
 
 ## 3. Opening, Editing & Write-Back Contract
 
-### Regular Binary / Office / Text Files
-- **Directory listing & `stat` (`lookup`, `getattr`, `readdir`):** Served strictly from SQLite metadata. Never downloads file bodies. Distinguishes unenumerated directories from known empty directories.
-- **Open/read of an online-only file:** Triggers whole-file hydration into staging on first content demand (coalescing concurrent requests for the same `(item, version)`), verifies integrity, then publishes to the immutable cache. Failed downloads return an error—never 0 bytes.
-- **Partial write / append / truncate:** Concurrent opens on the same inode share one coherent working file. Overwrites/appends hydrate base bytes first; `O_TRUNC` skips base download while retaining the base remote version for conflict detection.
-- **Atomic safe-saves (rename-over-target):**
-  Editors (Vim, VS Code, LibreOffice) write `.file.tmp`, `fsync`, and `rename` over `file.docx`.
-  - Already-open handles to the old target continue reading the old inode; fresh opens see the replacement.
-  - Because `oxdrive-core` tracks locally created staging objects vs. established remote Drive items (never relying on `*.tmp` filename heuristics), rename-over-target from a local staging item commits as a **content update to the existing target `remote_file_id`**, preserving sharing links, permissions, and Drive revision lineage.
-- **Crash-safe commit order:**
-  1. `fsync` staged working file.
-  2. Atomic same-filesystem `rename` into immutable blob store.
-  3. `fsync` blob parent directory.
-  4. Commit generation, namespace mutation, blob reference, and upload intent in one SQLite WAL transaction.
-- **Immutable generations:** Background uploads always read an immutable generation snapshot. If generation 7 finishes uploading while generation 8 is being edited, only generation 7 is acknowledged.
-- **FUSE tuning for v1:** Keep FUSE kernel writeback cache **disabled** initially to avoid delayed writes and unexpected read-modify-write amplification on write-only opens. Use bounded transfer worker pools so slow downloads cannot starve metadata lookups or cancellations.
+### Reads and hydration
+- **Directory listing & `stat` (`lookup`, `getattr`, `readdir`):** Served strictly from SQLite metadata. Never downloads file bodies. Distinguishes unenumerated directories from known empty directories. Unhydrated files report `st_blocks = 0`.
+- **Progressive whole-file hydration:** First content demand starts one sequential download per `(item, version)` into staging, shared by all concurrent readers. A `read(offset, len)` blocks only until the download frontier passes `offset + len`, so a header read on a large file returns in milliseconds while the rest continues. The blob is verified against Drive's `sha256Checksum` on completion and only then published to the immutable cache. A read beyond the frontier that would wait longer than a threshold may be served by a direct HTTP range request without caching. Failed downloads return an error, never 0 bytes or short data.
+- **Hydration policy by caller:** Opening a folder in a file manager, or running a desktop indexer, must not download the Drive. The VFS resolves the calling process (`req.pid` → `/proc/<pid>/comm`) and applies a configurable deny-list (thumbnailers, `tracker-miner-fs`, `baloo_file`, `updatedb`, `rg`/`grep` style crawlers are candidates to evaluate). Denied callers get `EACCES` on content reads of online-only files; hydrated and pinned files are always readable. The exact list is derived from the Phase 0 op traces.
+- **Remote change while cached:** When the Changes feed replaces a cached item's content, the VFS invalidates the kernel page cache for that inode (`notify_inval_inode`).
+
+### Writes
+- **Working file:** Concurrent opens on the same item share one coherent working file. Overwrites/appends hydrate base bytes first; `O_TRUNC` skips the base download while retaining the base `ContentVersion` for conflict detection.
+- **`fsync` semantics:** `fsync` makes the working file and a `dirty` marker row durable. It does **not** cut a generation, and it does not move the working file (open handles keep working).
+- **Generation cut:** A generation is snapshotted when the file has been closed by all writers and quiet for the settle window (default 3 s; also forced by `oxdrive sync --wait`). The snapshot uses reflink (`FICLONE`) where the filesystem supports it, a copy otherwise.
+- **Crash-safe commit order for a generation:**
+  1. `fsync` the snapshot.
+  2. Atomic same-filesystem `rename` into the immutable blob store.
+  3. `fsync` the blob parent directory.
+  4. Commit generation, blob reference, and upload intent in one SQLite WAL transaction.
+  On restart, a `dirty` marker without a generation means: snapshot the working file now.
+- **Immutable generations:** Background uploads always read an immutable generation snapshot. If generation 7 finishes uploading while generation 8 is being edited, only generation 7 is acknowledged. Intermediate generations that were never uploaded may be skipped.
+
+### Namespace settle window (safe-save handling)
+
+Editors save in several different patterns, and none may cost the file its Drive ID, sharing links, or revision lineage:
+
+| Pattern | Sequence |
+|---|---|
+| Rename-over-target (VS Code, many others) | write `.file.tmp`, `fsync`, `rename(.file.tmp → file)` |
+| Backup-rename (Vim default) | `rename(file → file~)`, create new `file`, write, `unlink(file~)` |
+| In-place | `open(O_TRUNC)`, write, close |
+| Lock/swap files | create and delete `.~lock.file#`, `.file.swp`, `4913` |
+
+Per-pattern detection does not scale. Instead, **namespace ops are local-immediate but remote-deferred**: the local view changes at once, while the outbound op waits in the queue for the settle window and is coalesced with its neighbours before anything is sent:
+
+- An established item (has `remote_file_id`) leaving `(parent, name)` plus a local-only file arriving at the same `(parent, name)` within the window collapses into **one content update on the established item**. The displaced name (`file~`) becomes the local-only one.
+- A local-only item created and removed within the window produces **no remote ops**.
+- Rename chains collapse to their net effect.
+- A small ignore list (lock and swap name patterns) keeps known ephemeral files local-only even if they outlive the window.
+
+Identity is decided by item state (established vs. local-only), never by filename heuristics alone.
+
+### FUSE tuning for v1
+Keep the kernel writeback cache **disabled** initially. Use bounded transfer worker pools so slow downloads cannot starve metadata lookups or cancellations. The systemd unit must clean up a stale mount on start (`fusermount3 -u`) so a daemon crash does not leave "Transport endpoint is not connected".
 
 ### Native Google Docs / Sheets / Slides
 - **Default behavior:** Present as small read-only launchers (`.gdoc`, `.gsheet`, `.gslides`) opening `webViewLink` (via desktop handler and `oxdrive open <path>`).
-- **Rationale:** Exporting a native Google Doc to `.docx` and re-importing via `files.update` *replaces* the document body, risking loss of comments/anchors, suggestions, formulas/formatting, and overwriting concurrent web collaborators.
-- **Optional export workflow (later):** `oxdrive export <path>` writes an explicitly named `.docx`/`.xlsx`/`.pptx` working copy tracking `(source_item_id, format, source_version)`. Publishing defaults to creating a new Office file; replacing the native doc is only an explicit conflict-checked import action—never triggered automatically on save.
+- **Rationale:** Exporting a native Google Doc to `.docx` and re-importing via `files.update` *replaces* the document body, risking loss of comments, suggestions, formulas/formatting, and overwriting concurrent web collaborators.
+- **Optional export workflow (later):** `oxdrive export <path>` writes an explicitly named working copy tracking `(source_item_id, format, source_version)`. Publishing defaults to creating a new Office file; replacing the native doc is only an explicit conflict-checked import action.
 
 ---
 
-## 4. All-Scope Data Model (SQLite WAL)
+## 4. Data Model (SQLite WAL)
 
-Logical tables in `oxdrive-core`:
+Tables are created by migration in the phase listed. Nothing is created earlier.
 
-| Table | Responsibility |
-|---|---|
-| `accounts` | Authenticated Google accounts, email, root Drive ID, quota snapshot |
-| `scopes` | Sync scopes per account: `my_drive`, `shared_drive:<drive_id>`, `shared_with_me` |
-| `cursors` | Durable Changes API page token + bootstrap state (`crawling` / `active`) per scope |
-| `items` | Stable `local_id` (UUID/u64), `account_id`, nullable `remote_file_id`, `drive_id`, `kind` (`file`/`folder`/`google_doc`/`shortcut`), `mime_type`, `raw_name`, `size`, `md5_checksum`, `remote_version`, `head_revision_id`, `web_view_link`, `trashed`, `modified_time`, `created_local_only`, capability flags (`can_download`, `can_edit`, `can_rename`, `can_trash`, `can_add_children`) |
-| `parent_edges` | Observed physical Drive parent relationships `(child_local_id, parent_remote_id)` — allows unknown/inaccessible parents |
-| `view_entries` | Synthetic root placements (`My Drive`, `Shared drives/<name>`, `Shared with me`) separate from physical parent edges |
-| `scope_items` | Tracks which scopes observe an item so removing one visibility path does not prematurely purge an item still visible via another |
-| `shortcut_targets` | `shortcut_local_id`, `target_remote_id`, `target_mime_type`, `target_resource_key` |
-| `inodes` / `dirents` | Stable POSIX inode numbers (Linux VFS layer) + persisted disambiguated sibling display names (handling Drive duplicate names + macOS case/Unicode collisions deterministically) |
-| `pin_rules` | Policy rules (`pinned` / `online_only` / `excluded`) scoped by `local_id`, `recursive` flag, `follow_shortcuts` (default `false`) |
-| `blobs` | Content-addressed / generation-addressed local files (`blob_id`, `path`, `size`, `sha256`, `state`: `staging`/`cached`/`pinned`/`dirty`, `last_accessed`) |
-| `generations` | Local content versions per `local_id` (`gen_num`, `blob_id`, `base_remote_version`, `base_head_revision`, `state`: `local_dirty`/`uploading`/`acked`/`conflict`) |
-| `operations` | Durable outbound mutation queue (`op_id`, `op_type`, `local_id`, `depends_on`, `generation`, `pregenerated_remote_id`, `resumable_session_uri`, `attempts`, `next_retry_at`, `last_error`) |
-| `local_changes` | Monotonic local sequence log (`seq`, `local_id`, `change_kind`, `payload`, `created_at`) driving both resumable IPC streams and macOS File Provider sync anchors |
+| Phase | Table | Responsibility |
+|---|---|---|
+| 0 | `accounts` | Authenticated Google accounts, email (from `about.get`), root folder ID, quota snapshot |
+| 1 | `cursors` | Durable Changes API page token + bootstrap state (`crawling` / `active`) per feed |
+| 1 | `items` | `local_id INTEGER PRIMARY KEY AUTOINCREMENT`, `account_id`, nullable `remote_file_id`, nullable `parent_remote_id`, `drive_id`, `kind`, `mime_type`, `raw_name`, `size`, `md5_checksum`, `sha256_checksum`, `head_revision_id`, `remote_version`, `web_view_link`, `trashed`, `modified_time`, `created_local_only`, capability flags |
+| 1 | `dirents` | Persisted disambiguated sibling display names (Drive duplicate names, `/` in names, later macOS case/Unicode collisions) |
+| 1 | `blobs` | Local content files (`blob_id`, `path`, `size`, `sha256`, `state`: `staging`/`cached`/`pinned`/`dirty`, `last_accessed`) |
+| 1 | `local_changes` | Monotonic local sequence log (`seq`, `local_id`, `change_kind`, `payload`, `created_at`) driving resumable IPC streams. Durable state changes only |
+| 2 | `pin_rules` | Policy rules (`pinned` / `online_only` / `excluded`) by `local_id`, `recursive`, `follow_shortcuts` (default `false`) |
+| 3 | `generations` | Local content versions per `local_id` (`gen_num`, `blob_id`, base `head_revision_id` + checksum, `state`: `local_dirty`/`uploading`/`acked`/`conflict`) |
+| 3 | `operations` | Durable outbound mutation queue (`op_id`, `op_type`, `local_id`, `depends_on`, `generation`, `not_before` (settle window), `pregenerated_remote_id`, `resumable_session_uri`, `attempts`, `next_retry_at`, `last_error`) |
+| 4 | `scopes`, `view_entries`, `scope_items`, `shortcut_targets` | Shared drive feeds, synthetic roots, multi-path visibility, shortcut resolution. Shape to be confirmed against real shared-drive data at the start of Phase 4 |
+
+Notes:
+
+- **No `parent_edges` table.** Drive items have exactly one parent (multi-parenting was removed in favour of shortcuts), so `items.parent_remote_id` is enough. `NULL` means the parent is unknown or inaccessible (typical for `Shared with me`).
+- **No `inodes` table.** The inode number is `local_id`.
+- `remote_version` is stored for diagnostics only; it never decides a conflict.
 
 ---
 
 ## 5. Google Drive Synchronization Strategy
 
-1. **Gap-free bootstrap:** Capture `changes.getStartPageToken` **before** crawling a scope, run paginated `files.list`, then replay `changes.list` from the captured token. Commit each page's updates + next page token in one SQLite transaction. A failed crawl never triggers mass deletion.
-2. **Multi-feed architecture:**
-   - **User feed:** One per account (`includeItemsFromAllDrives=true`, `supportsAllDrives=true`). Catches `My Drive`, Shared Drive membership changes, and direct non-member shares.
-   - **Per-Shared-Drive feeds:** Discover memberships via `drives.list`; run a dedicated `changes.list(driveId=..., supportsAllDrives=true, includeItemsFromAllDrives=true)` cursor per member Shared Drive.
-   - **`Shared with me` view:** Seeded and periodically reconciled via `files.list(q="sharedWithMe and trashed = false")`, refreshed between reconciliations via user-feed events.
-3. **Removals & revocations:** A `removed` event withdraws that scope's `scope_items` row; only when no active visibility remains is clean local access withdrawn. Pending local edits are always preserved as recoverable conflicts/failures.
-4. **Concurrency & retries:**
-   - Use Drive `files.generateIds` for retryable creates without duplicate files.
-   - Record `remote_version` + `head_revision_id` + `etag` and verify server-side preconditions (`If-Match` / revision check) in Phase 0 probes. Where server-side atomic compare-and-swap is unavailable on a given upload path, default to conservative conflict-copy creation so remote edits are never silently overwritten.
+1. **Gap-free bootstrap:** Capture `changes.getStartPageToken` **before** crawling, run a flat paginated `files.list` (not per-folder recursion) and build the tree from `parents`, then replay `changes.list` from the captured token. Commit each page's updates + next page token in one SQLite transaction. A failed crawl never triggers mass deletion.
+2. **Multi-feed architecture (Phase 4, unchanged):** Google's guidance is that tracking everything visible to a user requires the user change log plus the change log of every shared drive the user is a member of; item events seen in the user log for shared-drive content must not be relied on.
+   - **User feed:** One per account. Covers `My Drive`, shared drive membership changes, and items shared directly with a non-member.
+   - **Per-shared-drive feeds:** Discover memberships via `drives.list`; one `changes.list(driveId=...)` cursor per member drive.
+   - **`Shared with me` view:** Seeded and periodically reconciled via `files.list(q="sharedWithMe and trashed = false")`.
+3. **Removals & revocations:** A `removed` event withdraws that scope's visibility; only when no visibility remains is clean local access withdrawn. Pending local edits are always preserved as recoverable conflicts.
+4. **Concurrency without server-side compare-and-swap:**
+   - **Assume there is no CAS.** The v3 file resource has no `etag` field, and `If-Match` on the media upload route is undocumented. The Phase 3 probe confirms this against a live account; if a supported precondition turns out to exist it is an optimisation, not a dependency.
+   - **Content identity is `head_revision_id` + checksum.** The Drive `version` field increments on every server-side change, including metadata and changes invisible to the user, so comparing it produces false conflicts.
+   - **Upload protocol:** (a) `files.get` immediately before upload; if `head_revision_id` differs from the generation's base, do not upload over it: create a conflict copy. (b) Upload. (c) After upload, `revisions.list`; if a revision that is neither the base nor ours sits between them, another writer won the race in the check-to-write window. Their bytes are still in revision history: download that revision as a conflict copy and surface it. Net effect: a concurrent remote edit is never silently lost, even without CAS.
+   - Use `files.generateIds` for retryable creates without duplicate files.
    - Reconcile lost-response resumable uploads by querying the upload session status before retrying.
 5. **Cross-drive moves:** Return `EXDEV` in v1 rather than silently changing ownership/ACL semantics.
 
 ---
 
-## 6. Linux & macOS Platform Strategy
+## 6. Platform Strategy
 
 - **Linux (Phases 1–4):**
   - `oxdrive-vfs` uses `fuser` (FUSE3) mounted at `~/GoogleDrive` (configurable).
   - User service managed via `systemd --user`.
   - Secrets stored via OS Secret Service (`keyring`).
-- **macOS (Phase 5):**
-  - **Primary target:** Thin Swift **Apple Replicated File Provider** (`NSFileProviderReplicatedExtension`) bridging to `oxdrive-core`.
-    - Uses `local_changes.seq` as the File Provider sync anchor.
-    - Exposes stable item identifiers + distinct metadata/content versions.
-    - Lets macOS manage materialization/eviction (no competing LRU over OS-managed files).
-  - **Optional power-user fallback:** FUSE-T / macFUSE can exercise `oxdrive-vfs` directly if a POSIX mount is explicitly desired.
-  - Background daemon managed via `launchd`; secrets via macOS Keychain (`keyring`).
-- **GPUI Desktop App (`oxdrive-ui`, Phase 5):**
-  - Shared Linux & macOS UI built in `gpui` talking exclusively over `oxdrive-ipc`.
-  - Features shaped by CLI usage: tray/menu bar status icon, live transfer activity feed, recursive selective-sync folder tree (`Pinned` vs `Online-Only` with local/remote sizes), conflict resolver, quota & settings.
+- **macOS: decision deferred.** Google Drive for desktop already provides streaming plus offline pinning on macOS. A Replicated File Provider extension needs an Apple developer account, a signed sandboxed Swift extension, and a bridge to the Rust core. It is not a design driver before Phase 4 ships. The only constraint carried now is principle 2 (no POSIX types in core), which keeps the option open. If macOS is wanted sooner, FUSE-T over `oxdrive-vfs` is the cheap route.
+- **GPUI Desktop App (`oxdrive-ui`, Phase 5):** Built in `gpui`, talking exclusively over `oxdrive-ipc`. Tray status, live transfer feed, selective-sync folder tree, conflict resolver, quota & settings.
+
+### OAuth setup (affects every user today)
+
+- `https://www.googleapis.com/auth/drive` is a **restricted** scope. Public distribution requires Google verification and a security assessment. Until then users bring their own OAuth client ID (current behaviour).
+- **Do not leave the consent screen in "Testing".** Refresh tokens issued to External/Testing apps expire after 7 days, which breaks a background daemon weekly. Supported setups: Workspace **Internal** user type, or External published to **In production** (unverified is fine for personal use, with a warning screen). `oxdrive auth login` should detect `invalid_grant` on refresh and print this explanation.
+- Request only the `drive` scope. The account email comes from `about.get(fields=user)`; `userinfo.email` is unnecessary.
 
 ---
 
 ## 7. Phased Implementation Roadmap
 
-### Phase 0 — Contract Spikes & Foundation
-- Initialize `oxstack/oxdrive` Cargo workspace (`core`, `vfs`, `ipc`, `daemon`, `cli`).
-- Implement OAuth2 PKCE Desktop loopback auth + OS keychain storage (`oxdrive auth login|status|logout`).
-- Implement async Google Drive v3 client (`about.get`, `files.list`, `files.get`, `files.create`, `files.update` with resumable uploads, `files.generateIds`, `drives.list`, `changes.*`).
-- Implement the full all-scope SQLite schema + migrations in `oxdrive-core::db`.
-- Build live & mock contract probes (`oxdrive probe smoke`, `oxdrive probe concurrency`, `oxdrive probe editor-save`) to document exact Drive v3 precondition (`If-Match`/resumable upload), pre-generated ID, and editor atomic-save behavior.
-- **Exit criterion:** All workspace unit + mock Drive integration tests pass; live probes ready to verify Drive concurrency & OAuth behavior with a real account.
+### Phase 0 — Foundation & Op-Trace Spike
+- Cargo workspace, OAuth2 PKCE loopback auth + keychain (`oxdrive auth login|status|logout`). *(done)*
+- `DriveApi` trait with two implementations: the real HTTP client (read calls only for now: `about.get`, `files.list`, `files.get`, media download, `changes.*`) and `FakeDrive` (in-memory, deterministic, with a change feed).
+- **Op-trace spike:** a logging passthrough `fuser` filesystem over a scratch directory. Run Vim, VS Code, LibreOffice, Nautilus, Dolphin, a thumbnailer, and an indexer against it; commit the recorded op sequences under `tests/traces/`. These decide the safe-save coalescing rules and the hydration deny-list, and become replay fixtures.
+- CI: `cargo fmt --check`, `clippy -D warnings`, `cargo test`. Pinned toolchain.
+- **Exit criterion:** `oxdrive auth login` works against a real account with a non-expiring refresh token; traces committed; CI green.
 
 ### Phase 1 — Read-Only Linux FUSE Mount
-- Gap-free `My Drive` initial crawl + incremental `changes.list` poller.
-- Read-only FUSE3 mount (`oxdrive-vfs`) with stable inodes and deterministic duplicate-name disambiguation.
-- Whole-file on-demand hydration into staging + size-capped LRU cache.
+- **Slice first:** crawl `My Drive` into `items`, mount read-only, `ls` works. Then widen.
+- Gap-free crawl + incremental `changes.list` poller.
+- Stable inodes (`local_id`) and deterministic duplicate-name disambiguation.
+- Progressive hydration into staging + size-capped LRU cache with leases; hydration policy by caller.
 - Read-only `.gdoc`/`.gsheet`/`.gslides` launchers + `oxdrive open`.
 - Basic daemon IPC + `oxdrive status` / `oxdrive ls`.
-- **Exit criterion:** `ls -R` downloads 0 file bodies; daemon restart resumes cursor cleanly; failed fetch returns an error (never an empty 0-byte file).
+- **Exit criteria:** `ls -R` downloads 0 file bodies; browsing the mount in Nautilus and Dolphin with the desktop indexer running downloads 0 bytes; first read of a multi-GB file returns before the download completes; daemon restart resumes the cursor cleanly; failed fetch returns an error; simulator convergence test passes for the read path.
 
 ### Phase 2 — Offline Residency & Selective Sync (`pin`/`unpin`)
-- Recursive `pin` / `unpin` rules in SQLite + bounded background hydration workers with progress & bandwidth throttling.
+- Recursive `pin` / `unpin` rules + bounded background hydration workers with progress & bandwidth throttling.
 - Safe LRU eviction + disk-pressure (`ENOSPC`) checks.
 - Resumable IPC event stream (`oxdrive watch` / `oxdrive activity`).
 - **Exit criterion:** Pinned folders survive daemon restart and offline mode; unpinning respects overlapping pin rules and reclaims disk space safely.
 
 ### Phase 3 — Writable Linux MVP & Bidirectional Sync
-- Writable FUSE3 ops: create, write, truncate, atomic rename-over-target (preserving Drive ID), rename/move, mkdir, trash (`trashed = true`).
-- Crash-safe staging → immutable blob → SQLite generation commit pipeline.
-- Resumable upload queue with pre-generated IDs, conflict detection, conflict copies, `oxdrive conflicts`, and `oxdrive sync --wait`.
+- **First:** live concurrency probe (`oxdrive probe concurrency`) to confirm the no-CAS assumption and the revision-based detection in Section 5.4.
+- Add upload calls to `DriveApi` (`files.create`, `files.update` resumable, `files.generateIds`, `revisions.list`) and fault injection to `FakeDrive` (lost response, 5xx, 429, reordered and duplicated change events, concurrent remote writer).
+- Writable FUSE3 ops: create, write, truncate, rename/move, mkdir, trash.
+- Settle window + op coalescing, replay-tested against every committed editor trace.
+- Dirty marker → generation snapshot → upload queue, conflict copies, `oxdrive conflicts`, `oxdrive sync --wait`.
 - `systemd --user` service install (`oxdrive daemon install`).
-- **Exit criterion:** Kill daemon mid-save and mid-upload with real editors (Vim, VS Code, LibreOffice): every `fsync`ed save is recoverable; ambiguous remote outcomes are reconciled or surfaced cleanly.
+- **Exit criteria:** every invariant in Section 9 holds under simulator fault injection and under kill-at-every-step crash tests; saving with Vim, VS Code, and LibreOffice preserves the Drive file ID and creates no stray remote files; kill daemon mid-save and mid-upload: every `fsync`ed save is recoverable.
 
 ### Phase 4 — Shared Namespace
-- Enable `Shared drives/` (per-drive Changes feeds), `Shared with me/` (query-backed view), and Drive shortcuts on the existing Phase 1 schema.
-- Enforce per-operation Drive capabilities locally & reconcile server denials/revocations gracefully.
-- **Exit criterion:** Direct non-member share, inaccessible-parent, revocation-during-edit, broken-shortcut, and cross-scope `EXDEV` tests pass without schema migration breakage.
+- Validate the Phase 4 table shapes against real shared-drive and shared-with-me data, then migrate.
+- Enable `Shared drives/` (per-drive feeds), `Shared with me/` (query-backed view), and shortcuts.
+- Enforce per-operation Drive capabilities locally & reconcile server denials/revocations.
+- **Exit criterion:** Direct non-member share, inaccessible-parent, revocation-during-edit, broken-shortcut, and cross-scope `EXDEV` tests pass.
 
-### Phase 5 — macOS File Provider & GPUI Desktop App
-- Build `oxdrive-ui` in GPUI (Linux & macOS) consuming `oxdrive-ipc`.
-- Build Swift Replicated File Provider bridge for macOS over `oxdrive-core`.
-- **Exit criterion:** Native Finder/desktop integration, extension restart recovery, selective-sync UI, and conflict resolution work end-to-end on both Linux and macOS.
+### Phase 5 — GPUI Desktop App (and macOS decision)
+- Build `oxdrive-ui` in GPUI consuming `oxdrive-ipc`.
+- Decide macOS: none, FUSE-T, or File Provider (see Section 6).
+- **Exit criterion:** selective-sync UI and conflict resolution work end to end on Linux.
 
 ---
 
 ## 8. Explicitly Deferred from v1
 
-- Byte-range / sparse block caching (whole-file staging first for verifiable crash consistency)
+- Persistent byte-range / sparse block caching (progressive whole-file hydration first)
 - Cross-drive move emulation (`EXDEV` instead)
 - POSIX hard links
 - Distributed file locking
 - Hosting live writable SQLite/database files directly inside the mount
 - Automatic re-import of exported native Google Docs on local save
+- macOS Replicated File Provider (decision deferred, Section 6)
+- FUSE passthrough for hydrated files
+
+---
+
+## 9. Invariants & Test Strategy
+
+These must hold after any sequence of local ops, remote ops, crashes, and network faults:
+
+1. **No lost save.** Bytes acknowledged by `fsync` are eventually either the head revision on Drive, or present in a conflict copy, or still queued and visible in `oxdrive status`. Never silently dropped.
+2. **No silent remote overwrite.** A remote revision we did not base on is never destroyed without a conflict copy being produced.
+3. **Identity preservation.** An editor save of an established file never changes its `remote_file_id`.
+4. **No stray remote files.** Editor temp, backup, lock, and swap files never appear on Drive.
+5. **No phantom deletes.** A failed or partial crawl/poll never trashes or removes anything, locally or remotely.
+6. **Convergence.** With no further input and the network up, local view and remote state become identical and the op queue drains.
+7. **Read honesty.** A read returns correct bytes or an error; never zeros, never truncated data.
+8. **No metadata-triggered downloads.** `readdir`/`stat`/`lookup` never fetch content.
+
+How they are tested:
+
+- **`FakeDrive` simulator** behind the `DriveApi` trait: deterministic, seeded, with fault injection. Property tests generate interleavings of local ops, remote ops, faults, and restarts, then assert the invariants. A failing seed is committed as a regression test.
+- **Trace replay:** recorded editor/file-manager op sequences from Phase 0 run against the core and assert invariants 3, 4, and 8.
+- **Crash tests:** failpoints at each step of the commit order and upload protocol; restart and assert invariant 1.
+- **HTTP mocks (`wiremock`)** only for the thin real client: request shape, pagination, retry/backoff, resumable session handling.
+- **Live probes** stay manual and opt-in (`oxdrive probe ...`); they document Drive behaviour, they are not CI.
+
+---
+
+## 10. Review Changes (2026-12-04)
+
+| Change | Why |
+|---|---|
+| Schema built per phase by migration, not all up front | Unexercised tables are speculative; migrations are cheap |
+| `parent_edges` dropped, `inodes` dropped, `LocalItemId` is `i64` | Drive items have one parent; one integer serves as key and inode |
+| Settle window + op coalescing replaces the rename-over-target rule | Vim's default backup-rename save would have moved the Drive ID to `file~` and trashed it |
+| Generation cut at close + quiet, `fsync` only writes a dirty marker | Renaming the working file on `fsync` breaks open handles and copies the file on every `fsync` |
+| No-CAS assumption, conflict on revision/checksum, post-upload revision check | v3 has no `etag` field; `version` moves on non-content changes |
+| Progressive hydration + caller-based hydration policy | Whole-file blocking hangs readers on large files; indexers and thumbnailers would download the Drive |
+| `FakeDrive` simulator + invariants as the spec; op-trace spike in Phase 0 | HTTP mocks cannot find sync bugs; `probe editor-save` cannot run before a mount exists |
+| macOS File Provider deferred | Duplicates Google's own client at high cost |
+| OAuth setup documented, `userinfo.email` scope dropped | Testing-status refresh tokens expire in 7 days |
+| Protocol: sync metadata calls, `ContentLease`, opaque `ContentVersion`, NDJSON + `Hello`, ephemeral progress events | Eviction race, false conflicts, undefined framing, progress spam in the durable log |
