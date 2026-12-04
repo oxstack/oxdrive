@@ -1859,7 +1859,6 @@ dependencies = [
  "memchr",
  "nix",
  "page_size",
- "pkg-config",
  "smallvec",
  "zerocopy",
 ]
@@ -4692,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "oxdrive-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4706,7 +4705,7 @@ dependencies = [
 
 [[package]]
 name = "oxdrive-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4735,7 +4734,7 @@ dependencies = [
 
 [[package]]
 name = "oxdrive-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4753,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "oxdrive-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -4765,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "oxdrive-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",
@@ -4787,7 +4786,7 @@ dependencies = [
 
 [[package]]
 name = "oxdrive-ui-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4801,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "oxdrive-vfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "fuser",
