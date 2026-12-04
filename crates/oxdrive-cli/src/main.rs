@@ -1,13 +1,16 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use oxdrive_core::auth::{DEFAULT_ACCOUNT_KEY, HybridTokenStore, OAuthClient, TokenStore};
 use oxdrive_core::db::ReplicaDb;
-use oxdrive_core::drive::DriveClient;
+use oxdrive_core::drive::{DriveApi, DriveClient};
+use oxdrive_core::model::ItemKind;
 use oxdrive_core::probe::{run_concurrency_probe, run_smoke_probe};
+use oxdrive_core::sync::SyncEngine;
 use oxdrive_core::{AppPaths, Config, OAuthClientConfig};
-use oxdrive_ipc::IPC_PROTOCOL_VERSION;
+use oxdrive_ipc::{IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,6 +27,28 @@ struct Cli {
 enum Command {
     /// Show resolved config, data, cache, and IPC paths.
     Paths,
+    /// Show live daemon status (or local replica status if daemon is not running).
+    Status {
+        #[arg(long, default_value = DEFAULT_ACCOUNT_KEY)]
+        account: String,
+    },
+    /// List a Drive folder from the local SQLite replica (0 downloads).
+    Ls {
+        #[arg(default_value = "/")]
+        path: String,
+    },
+    /// Trigger an immediate My Drive crawl or incremental Changes poll.
+    Sync {
+        #[arg(long, default_value = DEFAULT_ACCOUNT_KEY)]
+        account: String,
+    },
+    /// Open a Google Doc/Sheet/Slide (or any Drive file) in your web browser.
+    Open {
+        path: String,
+        /// Print the webViewLink URL instead of launching the browser.
+        #[arg(long)]
+        print_url: bool,
+    },
     /// Manage Google OAuth2 credentials and login tokens.
     Auth {
         #[command(subcommand)]
@@ -124,6 +149,10 @@ async fn main() -> Result<()> {
             println!("staging:   {}", paths.staging_dir().display());
             println!("socket:    {}", paths.ipc_socket().display());
         }
+        Command::Status { account } => handle_status(&paths, &account).await?,
+        Command::Ls { path } => handle_ls(&paths, &path)?,
+        Command::Sync { account } => handle_sync(&paths, &account).await?,
+        Command::Open { path, print_url } => handle_open(&paths, &path, print_url)?,
         Command::Auth { command } => handle_auth(command, &paths).await?,
         Command::Probe { command } => handle_probe(command, &paths).await?,
         Command::Db { command } => handle_db(command, &paths)?,
@@ -134,6 +163,143 @@ async fn main() -> Result<()> {
         } => {
             oxdrive_vfs::trace::run_passthrough_tracer(&backing, &mount, &out)?;
         }
+    }
+    Ok(())
+}
+
+async fn handle_status(paths: &AppPaths, account: &str) -> Result<()> {
+    #[cfg(unix)]
+    if paths.ipc_socket().exists()
+        && let Ok(IpcResponse::Status(st)) =
+            oxdrive_ipc::send_request(&paths.ipc_socket(), IpcRequest::Status).await
+    {
+        println!("daemon:        running (ipc v{})", st.protocol_version);
+        println!(
+            "account:       {}",
+            st.account_email.as_deref().unwrap_or("(unknown)")
+        );
+        println!("mount:         {} (mounted={})", st.mount_path, st.mounted);
+        println!("sync_state:    {:?}", st.sync_state);
+        println!("pending_up:    {}", st.pending_uploads);
+        println!("conflicts:     {}", st.conflicts);
+        println!("change_seq:    {}", st.latest_event_seq);
+        return Ok(());
+    }
+
+    println!("daemon:        stopped");
+    if paths.db_file().exists() {
+        let db = ReplicaDb::open(&paths.db_file())?;
+        let stats = db.stats()?;
+        if let Some(acct) = db.get_account(account)? {
+            println!("account:       {}", acct.email);
+        }
+        println!("items:         {} (dirents={})", stats.items, stats.dirents);
+        println!(
+            "cache:         {} blob(s), {} bytes",
+            stats.blobs, stats.cached_bytes
+        );
+        println!("change_seq:    {}", stats.latest_change_seq);
+    } else {
+        println!(
+            "replica_db:    not initialized yet (run `oxdrive sync` or start `oxdrive-daemon`)"
+        );
+    }
+    Ok(())
+}
+
+fn handle_ls(paths: &AppPaths, path: &str) -> Result<()> {
+    let db = ReplicaDb::open(&paths.db_file())?;
+    let Some(target) = db.resolve_path(path)? else {
+        bail!("path not found in local replica: {path} (run `oxdrive sync` first)");
+    };
+
+    if target.kind != ItemKind::Folder {
+        let hydrated = db.has_hydrated_blob(target.local_id)?;
+        let state = if target.kind == ItemKind::GoogleDoc {
+            "gdoc"
+        } else if hydrated {
+            "cached"
+        } else {
+            "remote"
+        };
+        println!(
+            "{:<8} {:>10}  {}",
+            state,
+            target.size.unwrap_or(0),
+            target.raw_name
+        );
+        return Ok(());
+    }
+
+    let entries = db.list_dirents(target.local_id)?;
+    for entry in entries {
+        let state = match entry.item.kind {
+            ItemKind::Folder => "dir",
+            ItemKind::GoogleDoc => "gdoc",
+            ItemKind::Shortcut => "link",
+            ItemKind::File => {
+                if db.has_hydrated_blob(entry.item.local_id)? {
+                    "cached"
+                } else {
+                    "remote"
+                }
+            }
+        };
+        println!(
+            "{:<8} {:>10}  {}",
+            state,
+            entry.item.size.unwrap_or(0),
+            entry.display_name
+        );
+    }
+    Ok(())
+}
+
+async fn handle_sync(paths: &AppPaths, account: &str) -> Result<()> {
+    #[cfg(unix)]
+    if paths.ipc_socket().exists() {
+        match oxdrive_ipc::send_request(&paths.ipc_socket(), IpcRequest::SyncNow { wait: true })
+            .await
+        {
+            Ok(IpcResponse::Ack) => {
+                println!("Daemon sync complete.");
+                return Ok(());
+            }
+            Ok(IpcResponse::Error { code, message }) => {
+                bail!("daemon sync error ({code}): {message}");
+            }
+            _ => {}
+        }
+    }
+
+    paths.ensure_dirs()?;
+    let client: Arc<dyn DriveApi> = Arc::new(authenticated_drive_client(paths, account).await?);
+    let db = Arc::new(Mutex::new(ReplicaDb::open(&paths.db_file())?));
+    let sync = SyncEngine::new(client, db, account);
+    let outcome = sync.sync_once().await?;
+    println!(
+        "Synced: crawled={} changes={} next_token={}",
+        outcome.crawled_items,
+        outcome.applied_changes,
+        outcome.new_page_token.as_deref().unwrap_or("-")
+    );
+    Ok(())
+}
+
+fn handle_open(paths: &AppPaths, path: &str, print_url: bool) -> Result<()> {
+    let db = ReplicaDb::open(&paths.db_file())?;
+    let Some(item) = db.resolve_path(path)? else {
+        bail!("path not found in local replica: {path}");
+    };
+    let url = item.web_view_link.clone().unwrap_or_else(|| {
+        let id = item.remote_file_id.as_deref().unwrap_or_default();
+        format!("https://drive.google.com/open?id={id}")
+    });
+    if print_url {
+        println!("{url}");
+    } else {
+        println!("Opening {url}");
+        open_browser(&url)?;
     }
     Ok(())
 }
@@ -280,6 +446,11 @@ fn handle_db(command: DbCommand, paths: &AppPaths) -> Result<()> {
             println!("db_path:        {}", paths.db_file().display());
             println!("schema_version: {}", stats.schema_version);
             println!("accounts:       {}", stats.accounts);
+            println!("items:          {}", stats.items);
+            println!("dirents:        {}", stats.dirents);
+            println!("blobs:          {}", stats.blobs);
+            println!("cached_bytes:   {}", stats.cached_bytes);
+            println!("change_seq:     {}", stats.latest_change_seq);
         }
     }
     Ok(())

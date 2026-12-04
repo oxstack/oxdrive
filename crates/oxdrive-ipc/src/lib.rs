@@ -8,8 +8,12 @@ pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub enum IpcError {
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("incompatible ipc protocol version: client={client}, daemon={daemon}")]
     IncompatibleVersion { client: u32, daemon: u32 },
+    #[error("unexpected ipc frame: {0}")]
+    Protocol(String),
 }
 
 /// Every IPC connection opens with a `Hello` handshake before sending requests.
@@ -134,6 +138,70 @@ pub fn encode_ndjson<T: Serialize>(frame: &T) -> Result<String, IpcError> {
 /// Decodes a single newline-delimited JSON line.
 pub fn decode_ndjson<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T, IpcError> {
     Ok(serde_json::from_str(line.trim_end_matches(['\r', '\n']))?)
+}
+
+/// Sends a single request over the Unix domain socket after performing the `Hello` handshake.
+#[cfg(unix)]
+pub async fn send_request(
+    socket_path: &std::path::Path,
+    request: IpcRequest,
+) -> Result<IpcResponse, IpcError> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let stream = UnixStream::connect(socket_path).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let hello = encode_ndjson(&ClientFrame::Hello {
+        protocol_version: IPC_PROTOCOL_VERSION,
+    })?;
+    write_half.write_all(hello.as_bytes()).await?;
+    write_half.flush().await?;
+
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Err(IpcError::Protocol(
+            "daemon closed connection during handshake".into(),
+        ));
+    }
+    match decode_ndjson::<ServerFrame>(&line)? {
+        ServerFrame::Welcome { protocol_version } => {
+            if protocol_version != IPC_PROTOCOL_VERSION {
+                return Err(IpcError::IncompatibleVersion {
+                    client: IPC_PROTOCOL_VERSION,
+                    daemon: protocol_version,
+                });
+            }
+        }
+        ServerFrame::Response(IpcResponse::Error { code, message }) => {
+            return Err(IpcError::Protocol(format!("{code}: {message}")));
+        }
+        other => {
+            return Err(IpcError::Protocol(format!(
+                "expected Welcome, got {other:?}"
+            )));
+        }
+    }
+
+    let req_line = encode_ndjson(&ClientFrame::Request(request))?;
+    write_half.write_all(req_line.as_bytes()).await?;
+    write_half.flush().await?;
+
+    line.clear();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Err(IpcError::Protocol(
+            "daemon closed connection before response".into(),
+        ));
+    }
+    match decode_ndjson::<ServerFrame>(&line)? {
+        ServerFrame::Response(resp) => Ok(resp),
+        other => Err(IpcError::Protocol(format!(
+            "expected Response, got {other:?}"
+        ))),
+    }
 }
 
 #[cfg(test)]

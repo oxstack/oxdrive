@@ -1117,8 +1117,11 @@ name = "oxdrive-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bytes",
  "clap",
  "oxdrive-core",
+ "oxdrive-ipc",
  "oxdrive-vfs",
  "tokio",
  "tracing",
@@ -1132,7 +1135,9 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
