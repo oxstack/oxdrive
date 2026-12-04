@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod blob;
 pub mod cache;
+pub mod coalesce;
 pub mod config;
 pub mod db;
 pub mod drive;
@@ -11,6 +12,7 @@ pub mod model;
 pub mod probe;
 pub mod protocol;
 pub mod sync;
+pub mod uploader;
 
 pub use config::{AppPaths, Config, OAuthClientConfig};
 pub use error::{CoreError, Result};

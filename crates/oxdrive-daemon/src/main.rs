@@ -95,6 +95,16 @@ impl DriveApi for RefreshingDrive {
     async fn list_revisions(&self, file_id: &str) -> oxdrive_core::Result<RevisionListResponse> {
         self.client().await?.list_revisions(file_id).await
     }
+    async fn download_revision_stream(
+        &self,
+        file_id: &str,
+        revision_id: &str,
+    ) -> oxdrive_core::Result<tokio::sync::mpsc::Receiver<oxdrive_core::Result<Bytes>>> {
+        self.client()
+            .await?
+            .download_revision_stream(file_id, revision_id)
+            .await
+    }
     async fn generate_ids(&self, count: u32) -> oxdrive_core::Result<GeneratedIdsResponse> {
         self.client().await?.generate_ids(count).await
     }
@@ -115,6 +125,24 @@ impl DriveApi for RefreshingDrive {
         self.client()
             .await?
             .list_changes(page_token, drive_id)
+            .await
+    }
+    async fn create_folder(
+        &self,
+        metadata: &CreateFileMetadata,
+    ) -> oxdrive_core::Result<FileWithEtag> {
+        self.client().await?.create_folder(metadata).await
+    }
+    async fn update_metadata(
+        &self,
+        file_id: &str,
+        metadata: &UpdateFileMetadata,
+        add_parents: Option<&str>,
+        remove_parents: Option<&str>,
+    ) -> oxdrive_core::Result<FileWithEtag> {
+        self.client()
+            .await?
+            .update_metadata(file_id, metadata, add_parents, remove_parents)
             .await
     }
     async fn create_file_resumable(

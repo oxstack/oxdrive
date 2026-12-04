@@ -342,6 +342,11 @@ pub trait DriveApi: Send + Sync {
         file_id: &str,
     ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>>;
     async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse>;
+    async fn download_revision_stream(
+        &self,
+        file_id: &str,
+        revision_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>>;
     async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse>;
     async fn list_shared_drives(&self, page_token: Option<&str>) -> Result<DriveListResponse>;
     async fn get_start_page_token(&self, drive_id: Option<&str>) -> Result<String>;
@@ -350,6 +355,14 @@ pub trait DriveApi: Send + Sync {
         page_token: &str,
         drive_id: Option<&str>,
     ) -> Result<ChangeListResponse>;
+    async fn create_folder(&self, metadata: &CreateFileMetadata) -> Result<FileWithEtag>;
+    async fn update_metadata(
+        &self,
+        file_id: &str,
+        metadata: &UpdateFileMetadata,
+        add_parents: Option<&str>,
+        remove_parents: Option<&str>,
+    ) -> Result<FileWithEtag>;
     async fn create_file_resumable(
         &self,
         metadata: &CreateFileMetadata,
@@ -638,6 +651,99 @@ impl DriveClient {
         parse_json_response(resp).await
     }
 
+    pub async fn download_revision_stream(
+        &self,
+        file_id: &str,
+        revision_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>> {
+        let mut url = Url::parse(&format!(
+            "{}/files/{file_id}/revisions/{revision_id}",
+            self.api_base
+        ))?;
+        url.query_pairs_mut().append_pair("alt", "media");
+
+        let mut resp = self
+            .send_with_retry(|| {
+                self.stream_http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::DriveApi {
+                status: status.as_u16(),
+                message: body,
+            });
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(CoreError::Http(e))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    pub async fn create_folder(&self, metadata: &CreateFileMetadata) -> Result<FileWithEtag> {
+        let mut url = Url::parse(&format!("{}/files", self.api_base))?;
+        url.query_pairs_mut()
+            .append_pair("supportsAllDrives", "true")
+            .append_pair("fields", FILE_FIELDS);
+        let resp = self
+            .send_with_retry(|| {
+                self.http
+                    .post(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+                    .json(metadata)
+            })
+            .await?;
+        parse_file_with_etag(resp).await
+    }
+
+    pub async fn update_metadata(
+        &self,
+        file_id: &str,
+        metadata: &UpdateFileMetadata,
+        add_parents: Option<&str>,
+        remove_parents: Option<&str>,
+    ) -> Result<FileWithEtag> {
+        let mut url = Url::parse(&format!("{}/files/{file_id}", self.api_base))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("supportsAllDrives", "true")
+                .append_pair("fields", FILE_FIELDS);
+            if let Some(add) = add_parents {
+                q.append_pair("addParents", add);
+            }
+            if let Some(rem) = remove_parents {
+                q.append_pair("removeParents", rem);
+            }
+        }
+        let resp = self
+            .send_with_retry(|| {
+                self.http
+                    .patch(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+                    .json(metadata)
+            })
+            .await?;
+        parse_file_with_etag(resp).await
+    }
+
     pub async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse> {
         let mut url = Url::parse(&format!("{}/files/generateIds", self.api_base))?;
         url.query_pairs_mut()
@@ -918,6 +1024,14 @@ impl DriveApi for DriveClient {
         self.list_revisions(file_id).await
     }
 
+    async fn download_revision_stream(
+        &self,
+        file_id: &str,
+        revision_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>> {
+        self.download_revision_stream(file_id, revision_id).await
+    }
+
     async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse> {
         self.generate_ids(count).await
     }
@@ -936,6 +1050,21 @@ impl DriveApi for DriveClient {
         drive_id: Option<&str>,
     ) -> Result<ChangeListResponse> {
         self.list_changes(page_token, drive_id).await
+    }
+
+    async fn create_folder(&self, metadata: &CreateFileMetadata) -> Result<FileWithEtag> {
+        self.create_folder(metadata).await
+    }
+
+    async fn update_metadata(
+        &self,
+        file_id: &str,
+        metadata: &UpdateFileMetadata,
+        add_parents: Option<&str>,
+        remove_parents: Option<&str>,
+    ) -> Result<FileWithEtag> {
+        self.update_metadata(file_id, metadata, add_parents, remove_parents)
+            .await
     }
 
     async fn create_file_resumable(

@@ -116,6 +116,63 @@ CREATE TABLE IF NOT EXISTS pin_rules (
 );
 "#;
 
+/// Phase 3 migration: writable local replica (`dirty_markers`, `generations`, `operations`, `conflicts`).
+const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS dirty_markers (
+    local_id INTEGER PRIMARY KEY REFERENCES items(local_id) ON DELETE CASCADE,
+    working_path TEXT NOT NULL,
+    base_head_revision TEXT,
+    base_checksum TEXT,
+    fsynced_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS generations (
+    local_id INTEGER NOT NULL REFERENCES items(local_id) ON DELETE CASCADE,
+    gen_num INTEGER NOT NULL,
+    blob_id TEXT NOT NULL REFERENCES blobs(blob_id),
+    base_head_revision TEXT,
+    base_checksum TEXT,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (local_id, gen_num)
+);
+
+CREATE TABLE IF NOT EXISTS operations (
+    op_id TEXT PRIMARY KEY,
+    op_type TEXT NOT NULL,
+    local_id INTEGER NOT NULL REFERENCES items(local_id) ON DELETE CASCADE,
+    origin_parent_id INTEGER,
+    origin_name TEXT,
+    target_parent_id INTEGER,
+    target_name TEXT,
+    depends_on TEXT,
+    generation INTEGER,
+    not_before TEXT NOT NULL,
+    pregenerated_remote_id TEXT,
+    resumable_session_uri TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_operations_ready
+    ON operations(not_before, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS conflicts (
+    conflict_id TEXT PRIMARY KEY,
+    local_id INTEGER NOT NULL REFERENCES items(local_id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    conflict_copy_remote_id TEXT,
+    conflict_blob_id TEXT,
+    reason TEXT NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRow {
     pub account_id: String,
@@ -177,6 +234,58 @@ pub struct PinProgress {
 }
 
 #[derive(Debug, Clone)]
+pub struct DirtyMarkerRow {
+    pub local_id: LocalItemId,
+    pub working_path: String,
+    pub base_head_revision: Option<String>,
+    pub base_checksum: Option<String>,
+    pub fsynced_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationRow {
+    pub local_id: LocalItemId,
+    pub gen_num: i64,
+    pub blob_id: String,
+    pub base_head_revision: Option<String>,
+    pub base_checksum: Option<String>,
+    pub state: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OperationRow {
+    pub op_id: String,
+    pub op_type: String,
+    pub local_id: LocalItemId,
+    pub origin_parent_id: Option<LocalItemId>,
+    pub origin_name: Option<String>,
+    pub target_parent_id: Option<LocalItemId>,
+    pub target_name: Option<String>,
+    pub depends_on: Option<String>,
+    pub generation: Option<i64>,
+    pub not_before: DateTime<Utc>,
+    pub pregenerated_remote_id: Option<String>,
+    pub resumable_session_uri: Option<String>,
+    pub attempts: i64,
+    pub next_retry_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConflictRow {
+    pub conflict_id: String,
+    pub local_id: LocalItemId,
+    pub path: String,
+    pub conflict_copy_remote_id: Option<String>,
+    pub conflict_blob_id: Option<String>,
+    pub reason: String,
+    pub resolved: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ReplicaStats {
     pub schema_version: i64,
     pub accounts: i64,
@@ -186,6 +295,9 @@ pub struct ReplicaStats {
     pub cached_bytes: u64,
     pub pinned_bytes: u64,
     pub pin_rules: i64,
+    pub dirty_files: i64,
+    pub pending_operations: i64,
+    pub unresolved_conflicts: i64,
     pub latest_change_seq: i64,
 }
 
@@ -243,7 +355,12 @@ impl ReplicaDb {
             );",
         )?;
 
-        let migrations: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
+        let migrations: &[(i64, &str)] = &[
+            (1, MIGRATION_V1),
+            (2, MIGRATION_V2),
+            (3, MIGRATION_V3),
+            (4, MIGRATION_V4),
+        ];
         for &(version, sql) in migrations {
             let applied: Option<i64> = self
                 .conn
@@ -558,7 +675,8 @@ impl ReplicaDb {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // Drop dirents for trashed items OR items whose parent no longer resolves locally.
+        // Drop dirents for trashed items OR items whose parent no longer resolves locally,
+        // NEVER clobbering local-only items or items with pending local namespace ops.
         tx.execute(
             "DELETE FROM dirents
              WHERE child_local_id IN (
@@ -570,12 +688,19 @@ impl ReplicaDb {
                   AND p.trashed = 0
                  WHERE c.account_id = ?1
                    AND c.local_id != 1
+                   AND c.created_local_only = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM operations o
+                       WHERE o.local_id = c.local_id
+                         AND o.op_type IN ('rename', 'trash', 'create_file', 'create_folder')
+                   )
                    AND (c.trashed = 1 OR p.local_id IS NULL)
              )",
             params![account_id],
         )?;
 
-        // Fetch all active non-root items whose parent exists locally.
+        // Fetch all active non-root remote items whose parent exists locally and that have
+        // no pending local namespace mutation.
         let candidates: Vec<(i64, i64, String, String, String, Option<String>)> = {
             let mut stmt = tx.prepare(
                 "SELECT c.local_id, p.local_id, c.kind, c.mime_type, c.raw_name, c.remote_file_id
@@ -585,8 +710,14 @@ impl ReplicaDb {
                   AND p.remote_file_id = c.parent_remote_id
                  WHERE c.account_id = ?1
                    AND c.local_id != 1
+                   AND c.created_local_only = 0
                    AND c.trashed = 0
                    AND p.trashed = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM operations o
+                       WHERE o.local_id = c.local_id
+                         AND o.op_type IN ('rename', 'trash')
+                   )
                  ORDER BY c.local_id ASC",
             )?;
             let rows = stmt.query_map(params![account_id], |r| {
@@ -673,6 +804,15 @@ impl ReplicaDb {
             if child_id == LocalItemId::ROOT.0 {
                 continue;
             }
+            let has_local_ns_op: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM operations
+                 WHERE local_id = ?1 AND op_type IN ('rename', 'trash', 'create_file', 'create_folder')",
+                params![child_id],
+                |r| r.get(0),
+            )?;
+            if has_local_ns_op > 0 {
+                continue;
+            }
             let row = tx
                 .query_row(
                     "SELECT p.local_id, c.kind, c.mime_type, c.raw_name, c.remote_file_id, c.trashed
@@ -681,7 +821,7 @@ impl ReplicaDb {
                        ON p.account_id = c.account_id
                       AND p.remote_file_id = c.parent_remote_id
                       AND p.trashed = 0
-                     WHERE c.local_id = ?1 AND c.account_id = ?2",
+                     WHERE c.local_id = ?1 AND c.account_id = ?2 AND c.created_local_only = 0",
                     params![child_id, account_id],
                     |r| {
                         Ok(DirentCandidate {
@@ -1346,6 +1486,17 @@ impl ReplicaDb {
         let pin_rules: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM pin_rules", [], |r| r.get(0))?;
+        let dirty_files: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM dirty_markers", [], |r| r.get(0))?;
+        let pending_operations: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM operations", [], |r| r.get(0))?;
+        let unresolved_conflicts: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM conflicts WHERE resolved = 0",
+            [],
+            |r| r.get(0),
+        )?;
         let latest_change_seq: i64 =
             self.conn
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM local_changes", [], |r| {
@@ -1360,8 +1511,19 @@ impl ReplicaDb {
             cached_bytes,
             pinned_bytes,
             pin_rules,
+            dirty_files,
+            pending_operations,
+            unresolved_conflicts,
             latest_change_seq,
         })
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 }
 
@@ -1422,6 +1584,24 @@ fn upsert_remote_file_tx(
         )
         .optional()?;
 
+    // Reconcile lost-response create race: if `SyncEngine` observes a file whose ID matches a
+    // pending outbound `operations.pregenerated_remote_id`, attach it to that existing local item
+    // instead of inserting a duplicate row!
+    let existing = match existing {
+        Some(found) => Some(found),
+        None => tx
+            .query_row(
+                "SELECT i.local_id, i.head_revision_id, i.sha256_checksum
+                 FROM operations o
+                 JOIN items i ON i.local_id = o.local_id
+                 WHERE o.pregenerated_remote_id = ?1 AND i.account_id = ?2
+                 LIMIT 1",
+                params![file.id, account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?,
+    };
+
     let parent_remote_id = file.parents.first().cloned();
     let kind = ItemKind::from_mime(&file.mime_type);
     let caps = file
@@ -1432,51 +1612,103 @@ fn upsert_remote_file_tx(
 
     let (local_id, content_changed) = if let Some((id, prev_rev, prev_sha)) = existing {
         let changed = prev_rev != file.head_revision_id || prev_sha != file.sha256_checksum;
-        tx.execute(
-            "UPDATE items SET
-                parent_remote_id = ?2,
-                drive_id = ?3,
-                kind = ?4,
-                mime_type = ?5,
-                raw_name = ?6,
-                size = ?7,
-                md5_checksum = ?8,
-                sha256_checksum = ?9,
-                head_revision_id = ?10,
-                remote_version = ?11,
-                web_view_link = ?12,
-                trashed = ?13,
-                can_download = ?14,
-                can_edit = ?15,
-                can_rename = ?16,
-                can_trash = ?17,
-                can_add_children = ?18,
-                modified_time = ?19,
-                updated_at = ?20
-             WHERE local_id = ?1",
-            params![
-                id,
-                parent_remote_id,
-                file.drive_id,
-                kind.as_str(),
-                file.mime_type,
-                file.name,
-                file.parsed_size().map(|s| s as i64),
-                file.md5_checksum,
-                file.sha256_checksum,
-                file.head_revision_id,
-                file.parsed_version(),
-                file.web_view_link,
-                i32::from(file.trashed),
-                i32::from(caps.can_download),
-                i32::from(caps.can_edit),
-                i32::from(caps.can_rename),
-                i32::from(caps.can_trash),
-                i32::from(caps.can_add_children),
-                file.modified_time.map(|t| t.to_rfc3339()),
-                now,
-            ],
+        let has_pending_ns: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM operations
+             WHERE local_id = ?1 AND op_type IN ('rename', 'trash', 'create_file', 'create_folder')",
+            params![id],
+            |r| r.get(0),
         )?;
+        if has_pending_ns > 0 {
+            // Preserve pending local namespace intent while still recording remote_file_id
+            // (for pregenerated-ID reconciliation) and updated remote revision/checksum!
+            tx.execute(
+                "UPDATE items SET
+                    remote_file_id = COALESCE(remote_file_id, ?18),
+                    drive_id = ?2,
+                    kind = ?3,
+                    mime_type = ?4,
+                    size = ?5,
+                    md5_checksum = ?6,
+                    sha256_checksum = ?7,
+                    head_revision_id = ?8,
+                    remote_version = ?9,
+                    web_view_link = ?10,
+                    can_download = ?11,
+                    can_edit = ?12,
+                    can_rename = ?13,
+                    can_trash = ?14,
+                    can_add_children = ?15,
+                    modified_time = ?16,
+                    updated_at = ?17
+                 WHERE local_id = ?1",
+                params![
+                    id,
+                    file.drive_id,
+                    kind.as_str(),
+                    file.mime_type,
+                    file.parsed_size().map(|s| s as i64),
+                    file.md5_checksum,
+                    file.sha256_checksum,
+                    file.head_revision_id,
+                    file.parsed_version(),
+                    file.web_view_link,
+                    i32::from(caps.can_download),
+                    i32::from(caps.can_edit),
+                    i32::from(caps.can_rename),
+                    i32::from(caps.can_trash),
+                    i32::from(caps.can_add_children),
+                    file.modified_time.map(|t| t.to_rfc3339()),
+                    now,
+                    file.id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE items SET
+                    parent_remote_id = ?2,
+                    drive_id = ?3,
+                    kind = ?4,
+                    mime_type = ?5,
+                    raw_name = ?6,
+                    size = ?7,
+                    md5_checksum = ?8,
+                    sha256_checksum = ?9,
+                    head_revision_id = ?10,
+                    remote_version = ?11,
+                    web_view_link = ?12,
+                    trashed = ?13,
+                    can_download = ?14,
+                    can_edit = ?15,
+                    can_rename = ?16,
+                    can_trash = ?17,
+                    can_add_children = ?18,
+                    modified_time = ?19,
+                    updated_at = ?20
+                 WHERE local_id = ?1",
+                params![
+                    id,
+                    parent_remote_id,
+                    file.drive_id,
+                    kind.as_str(),
+                    file.mime_type,
+                    file.name,
+                    file.parsed_size().map(|s| s as i64),
+                    file.md5_checksum,
+                    file.sha256_checksum,
+                    file.head_revision_id,
+                    file.parsed_version(),
+                    file.web_view_link,
+                    i32::from(file.trashed),
+                    i32::from(caps.can_download),
+                    i32::from(caps.can_edit),
+                    i32::from(caps.can_rename),
+                    i32::from(caps.can_trash),
+                    i32::from(caps.can_add_children),
+                    file.modified_time.map(|t| t.to_rfc3339()),
+                    now,
+                ],
+            )?;
+        }
         (LocalItemId(id), changed)
     } else {
         tx.execute(
