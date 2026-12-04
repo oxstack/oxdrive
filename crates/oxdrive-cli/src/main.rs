@@ -99,6 +99,9 @@ enum Command {
         /// Check for a newer version without installing.
         #[arg(long)]
         check: bool,
+        /// Use the rolling `dev` pre-release channel built from `main`.
+        #[arg(long)]
+        dev: bool,
         /// Emit machine-readable JSON status.
         #[arg(long)]
         json: bool,
@@ -248,7 +251,7 @@ async fn main() -> Result<()> {
         Command::Watch { after_seq, json } => handle_watch(&paths, after_seq, json).await?,
         Command::Sync { wait, account } => handle_sync(&paths, wait, &account).await?,
         Command::Conflicts { all, resolve } => handle_conflicts(&paths, all, resolve).await?,
-        Command::Update { check, json } => handle_update(check, json).await?,
+        Command::Update { check, dev, json } => handle_update(check, dev, json).await?,
         Command::Daemon { command } => handle_daemon(command, &paths)?,
         Command::Open { path, print_url } => handle_open(&paths, &path, print_url)?,
         Command::Auth { command } => handle_auth(command, &paths).await?,
@@ -818,9 +821,18 @@ async fn handle_conflicts(
     Ok(())
 }
 
-async fn handle_update(check_only: bool, json: bool) -> Result<()> {
+async fn handle_update(check_only: bool, dev: bool, json: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let release = oxdrive_core::update::check_latest_release(current).await?;
+    let use_dev = dev
+        || std::env::var("OXDRIVE_CHANNEL")
+            .ok()
+            .is_some_and(|c| c.eq_ignore_ascii_case("dev"));
+    let channel = if use_dev {
+        oxdrive_core::update::UpdateChannel::Dev
+    } else {
+        oxdrive_core::update::UpdateChannel::Stable
+    };
+    let release = oxdrive_core::update::check_release_for_channel(channel, current).await?;
 
     if check_only {
         if json {

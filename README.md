@@ -16,7 +16,11 @@
 Install prebuilt, SHA-256 verified release binaries (`oxdrive`, `oxdrive-daemon`, `oxdrive-ui`) and the desktop launcher in one command:
 
 ```sh
+# Latest stable release (v* tags)
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxdrive/main/install.sh | sh
+
+# Rolling dev pre-release (automatically updated on every push to main)
+curl -fsSL https://raw.githubusercontent.com/oxstack/oxdrive/main/install.sh | sh -s -- --dev
 ```
 
 Requires `fuse3` (`libfuse3`) and a running OS keyring daemon (`gnome-keyring` / Secret Service). Pass `--enable-service` to also install and start the `systemd --user` background daemon (`... | sh -s -- --enable-service`), or run `./install.sh --from-source` inside a git checkout to compile locally with Rust.
@@ -48,7 +52,8 @@ OXDrive checks GitHub Releases (`oxstack/oxdrive`) automatically in `oxdrive-ui`
 
 ```bash
 oxdrive update --check
-oxdrive update
+oxdrive update         # latest stable v* release
+oxdrive update --dev   # latest rolling dev pre-release from main
 ```
 
 ## Links & Legal

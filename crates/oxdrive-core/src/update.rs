@@ -11,6 +11,14 @@ use crate::error::{CoreError, Result};
 
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/oxstack/oxdrive/releases/latest";
+pub const GITHUB_DEV_RELEASE_API: &str =
+    "https://api.github.com/repos/oxstack/oxdrive/releases/tags/dev";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Dev,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
@@ -97,10 +105,81 @@ pub fn verify_sha256_manifest(manifest: &str, asset_name: &str, bytes: &[u8]) ->
     Ok(())
 }
 
-/// Checks GitHub Releases for a newer published version than `current_version`.
-/// Returns `Ok(None)` when already up to date or no release has been published yet.
+/// Checks GitHub Releases for a newer published version than `current_version` on the `stable`
+/// channel (`v*` tags). Returns `Ok(None)` when already up to date or no release exists yet.
 pub async fn check_latest_release(current_version: &str) -> Result<Option<ReleaseInfo>> {
-    check_latest_release_from(GITHUB_RELEASES_API, current_version).await
+    check_release_for_channel(UpdateChannel::Stable, current_version).await
+}
+
+/// Checks GitHub Releases for `Stable` (`releases/latest`, non-prerelease `v*` tags) or `Dev`
+/// (`releases/tags/dev`, rolling `main` pre-release).
+pub async fn check_release_for_channel(
+    channel: UpdateChannel,
+    current_version: &str,
+) -> Result<Option<ReleaseInfo>> {
+    match channel {
+        UpdateChannel::Stable => {
+            check_latest_release_from(GITHUB_RELEASES_API, current_version).await
+        }
+        UpdateChannel::Dev => check_dev_release_from(GITHUB_DEV_RELEASE_API, current_version).await,
+    }
+}
+
+pub async fn check_dev_release_from(
+    api_url: &str,
+    current_version: &str,
+) -> Result<Option<ReleaseInfo>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("oxdrive/{current_version}"))
+        .build()
+        .map_err(|e| CoreError::Update(format!("http client init failed: {e}")))?;
+
+    let resp = client
+        .get(api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| CoreError::Update(format!("dev update check request failed: {e}")))?;
+
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(CoreError::Update(format!(
+            "dev update check returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let rel: GithubRelease = resp
+        .json()
+        .await
+        .map_err(|e| CoreError::Update(format!("invalid release JSON: {e}")))?;
+    if rel.draft {
+        return Ok(None);
+    }
+
+    let asset_name = platform_asset_name();
+    let asset_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name == asset_name)
+        .map(|a| a.browser_download_url.clone());
+    let checksums_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS")
+        .map(|a| a.browser_download_url.clone());
+
+    Ok(Some(ReleaseInfo {
+        tag: rel.tag_name.clone(),
+        version: rel.tag_name,
+        html_url: rel.html_url,
+        asset_name,
+        asset_url,
+        checksums_url,
+    }))
 }
 
 pub async fn check_latest_release_from(
