@@ -8,24 +8,21 @@ Instructions for any agent (or human) working in this repository.
 
 ## Where the project is
 
-Phase 0. Done: workspace scaffold, OAuth2 PKCE + keychain. Next, in order:
+Phase 0 complete (code & CI). Done:
+- Workspace scaffold, OAuth2 PKCE + keychain (`userinfo.email` dropped, `invalid_grant` Testing-status diagnostics).
+- `DriveApi` trait with real `DriveClient` + in-memory deterministic `FakeDrive` simulator (fault injection, change feed, revision history).
+- `LocalItemId(i64)`, `ContentVersion`, sync metadata `ReplicaStore` + `ContentLease`, NDJSON `oxdrive-ipc` with `Hello` handshake and durable vs ephemeral events.
+- Phase 0 SQLite migration v1 (`accounts` only).
+- FUSE3 op-trace logger (`oxdrive trace`) ready to record editor/file-manager traces into `tests/traces/`.
+- GitHub Actions CI (`cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`).
 
-1. `DriveApi` trait in `oxdrive-core`, with the real HTTP client (read calls only) and an in-memory `FakeDrive`.
-2. Op-trace spike: logging passthrough `fuser` filesystem, traces committed under `tests/traces/`.
-3. CI (`cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`) and `rust-toolchain.toml`.
-4. Phase 1 slice: crawl → `items` → read-only mount → `ls`.
+Next, in order:
 
-Do not start a later phase's work early. In particular: no upload code, no shared-drive tables, no macOS code before their phase.
+1. Record real editor/file-manager op traces (`oxdrive trace`) into `tests/traces/` and verify `oxdrive auth login` against a real account.
+2. Phase 1 walking skeleton: migration v2 (`cursors`, `items`, `dirents`, `blobs`, `local_changes`) → gap-free `My Drive` crawl → read-only FUSE3 mount → `ls`.
+3. Phase 1 full: progressive hydration with `ContentLease`, LRU cache, caller-based hydration deny-list, `.gdoc` launchers, basic daemon IPC (`oxdrive status` / `ls`).
 
-## Code changes owed to the design review
-
-The scaffold predates the 2026-12-04 revision of `DESIGN.md`. Bring it in line when you next touch each file:
-
-- `model.rs`: `LocalItemId` becomes `i64` (SQLite rowid), not `Uuid`. Add `ContentVersion { head_revision_id, checksum }`. Add `sha256_checksum` and `parent_remote_id` to `ItemRecord`.
-- `protocol.rs`: metadata methods (`list_children`, `get_item`, `enumerate_changes`) become synchronous. `fetch_content` returns a `ContentLease` that pins the blob, not a `PathBuf`. `commit_content` takes `ContentVersion`, not `Option<i64>`. Add `not_before`-style deferral to namespace ops when Phase 3 starts.
-- `config.rs`: remove `userinfo.email` from `default_scopes`; read the email from `about.get`.
-- `auth.rs`: on `invalid_grant` during refresh, print the Testing-status explanation from DESIGN.md Section 6.
-- `oxdrive-ipc`: NDJSON framing, `Hello { protocol_version }` handshake, `TransferProgress` moved out of the `seq`-numbered event type, enums instead of `String` for `direction` and `policy`.
+Do not start a later phase's work early. In particular: no shared-drive tables or macOS platform code before their phase.
 
 ## Hard rules
 

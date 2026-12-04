@@ -168,8 +168,8 @@ Notes:
   - `oxdrive-vfs` uses `fuser` (FUSE3) mounted at `~/GoogleDrive` (configurable).
   - User service managed via `systemd --user`.
   - Secrets stored via OS Secret Service (`keyring`).
-- **macOS: decision deferred.** Google Drive for desktop already provides streaming plus offline pinning on macOS. A Replicated File Provider extension needs an Apple developer account, a signed sandboxed Swift extension, and a bridge to the Rust core. It is not a design driver before Phase 4 ships. The only constraint carried now is principle 2 (no POSIX types in core), which keeps the option open. If macOS is wanted sooner, FUSE-T over `oxdrive-vfs` is the cheap route.
-- **GPUI Desktop App (`oxdrive-ui`, Phase 5):** Built in `gpui`, talking exclusively over `oxdrive-ipc`. Tray status, live transfer feed, selective-sync folder tree, conflict resolver, quota & settings.
+- **macOS (Phase 5 expansion, not a Phases 1–4 design driver):** Keep `oxdrive-core` free of POSIX/FUSE/Apple types (principle 2) so macOS expansion stays clean without slowing down Linux Phases 1–4. When entering Phase 5, choose between FUSE-T over `oxdrive-vfs` (fast path) and a native Swift Replicated File Provider extension (Finder badges, zero FUSE dependency) based on real Linux daemon learnings.
+- **GPUI Desktop App (`oxdrive-ui`, Phase 5):** Cross-platform (Linux & macOS) UI built in `gpui`, talking exclusively over `oxdrive-ipc`. Tray status, live transfer feed, selective-sync folder tree, conflict resolver, quota & settings.
 
 ### OAuth setup (affects every user today)
 
@@ -218,10 +218,10 @@ Notes:
 - Enforce per-operation Drive capabilities locally & reconcile server denials/revocations.
 - **Exit criterion:** Direct non-member share, inaccessible-parent, revocation-during-edit, broken-shortcut, and cross-scope `EXDEV` tests pass.
 
-### Phase 5 — GPUI Desktop App (and macOS decision)
-- Build `oxdrive-ui` in GPUI consuming `oxdrive-ipc`.
-- Decide macOS: none, FUSE-T, or File Provider (see Section 6).
-- **Exit criterion:** selective-sync UI and conflict resolution work end to end on Linux.
+### Phase 5 — GPUI Desktop App (Linux & macOS)
+- Build `oxdrive-ui` in GPUI for Linux and macOS consuming `oxdrive-ipc`.
+- Add macOS mount backend (FUSE-T over `oxdrive-vfs` or Replicated File Provider extension, decided at Phase 5 entry).
+- **Exit criterion:** selective-sync UI and conflict resolution work end to end on Linux and macOS.
 
 ---
 

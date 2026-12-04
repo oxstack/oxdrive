@@ -31,6 +31,6 @@ oxdrive/
 - **Phase 2 — Selective Sync (`pin`/`unpin`):** Recursive pin policies, background hydration workers, eviction, offline reads, resumable IPC stream.
 - **Phase 3 — Writable Linux MVP:** Create, edit, editor saves preserving Drive IDs (settle window + op coalescing), rename, mkdir, trash, durable immutable-generation upload queue, revision-based conflict recovery.
 - **Phase 4 — Shared Namespace:** `Shared drives/`, `Shared with me/`, shortcuts, and per-operation capability enforcement, with tables added by migration.
-- **Phase 5 — GPUI App:** `oxdrive-ui` (GPUI) over the same IPC. macOS support is a deferred decision.
+- **Phase 5 — GPUI App (Linux & macOS):** `oxdrive-ui` (GPUI) over the same IPC, plus macOS mount backend (FUSE-T or Replicated File Provider).
 
 See [DESIGN.md](./DESIGN.md) for the complete technical specification and [AGENTS.md](./AGENTS.md) for contributor and agent rules.
