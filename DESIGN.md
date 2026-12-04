@@ -152,11 +152,11 @@ Notes:
    - **Per-shared-drive feeds:** Discover memberships via `drives.list`; one `changes.list(driveId=...)` cursor per member drive.
    - **`Shared with me` view:** Seeded and periodically reconciled via `files.list(q="sharedWithMe and trashed = false")`.
 3. **Removals & revocations:** A `removed` event withdraws that scope's visibility; only when no visibility remains is clean local access withdrawn. Pending local edits are always preserved as recoverable conflicts.
-4. **Concurrency without server-side compare-and-swap:**
-   - **Assume there is no CAS.** The v3 file resource has no `etag` field, and `If-Match` on the media upload route is undocumented. The Phase 3 probe confirms this against a live account; if a supported precondition turns out to exist it is an optimisation, not a dependency.
-   - **Content identity is `head_revision_id` + checksum.** The Drive `version` field increments on every server-side change, including metadata and changes invisible to the user, so comparing it produces false conflicts.
-   - **Upload protocol:** (a) `files.get` immediately before upload; if `head_revision_id` differs from the generation's base, do not upload over it: create a conflict copy. (b) Upload. (c) After upload, `revisions.list`; if a revision that is neither the base nor ours sits between them, another writer won the race in the check-to-write window. Their bytes are still in revision history: download that revision as a conflict copy and surface it. Net effect: a concurrent remote edit is never silently lost, even without CAS.
-   - Use `files.generateIds` for retryable creates without duplicate files.
+4. **Concurrency without server-side compare-and-swap (confirmed empirically 2026-12-04 via `oxdrive probe concurrency`):**
+   - **No CAS (confirmed live):** Real Drive v3 resumable uploads return **no `ETag` header** (`None`) and do **not** reject concurrent commits (`412` never occurred).
+   - **Content identity is `head_revision_id` + checksum (confirmed live):** On a single content update in the live probe, Drive's `version` jumped `1 → 4` while `headRevisionId` advanced cleanly by one revision. `version` must never decide conflicts.
+   - **Upload protocol (confirmed live):** (a) `files.get` immediately before upload; if `head_revision_id` differs from the generation's base, do not upload over it: create a conflict copy. (b) Upload. (c) After upload, `revisions.list`; our live probe confirmed all 3 revisions (base, concurrent writer, ours) are preserved and the interleaved revision is reliably detected. Download that interleaved revision as a conflict copy and surface it. Net effect: a concurrent remote edit is never silently lost, even without CAS.
+   - **`files.generateIds` (confirmed live):** Pre-generated IDs are honored on resumable create (`honored = true`), making creates retryable without duplicates.
    - Reconcile lost-response resumable uploads by querying the upload session status before retrying.
 5. **Cross-drive moves:** Return `EXDEV` in v1 rather than silently changing ownership/ACL semantics.
 
