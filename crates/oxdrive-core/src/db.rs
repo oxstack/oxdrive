@@ -221,6 +221,13 @@ ALTER TABLE dirty_markers ADD COLUMN open_writers INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE operations ADD COLUMN conflict_pregenerated_id TEXT;
 "#;
 
+/// Provenance flag: the item was created on this machine (not first observed from Drive).
+/// Lets a late rename-over-target of an already-uploaded local temp file stay a content
+/// update of the target (Invariant 3) with no dependence on the settle clock.
+const MIGRATION_V7: &str = r#"
+ALTER TABLE items ADD COLUMN born_local INTEGER NOT NULL DEFAULT 0;
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRow {
     pub account_id: String,
@@ -415,6 +422,7 @@ impl ReplicaDb {
             (4, MIGRATION_V4),
             (5, MIGRATION_V5),
             (6, MIGRATION_V6),
+            (7, MIGRATION_V7),
         ];
         for &(version, sql) in migrations {
             let applied: Option<i64> = self

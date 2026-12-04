@@ -172,6 +172,10 @@ impl ReplicaDb {
                 )?;
                 let backup_local_id = tx.last_insert_rowid();
                 tx.execute(
+                    "UPDATE items SET born_local = 1 WHERE local_id = ?1",
+                    params![backup_local_id],
+                )?;
+                tx.execute(
                     "INSERT OR REPLACE INTO dirents (parent_local_id, display_name, child_local_id)
                      VALUES (?1, ?2, ?3)",
                     params![backup_parent, backup_name, backup_local_id],
@@ -224,6 +228,10 @@ impl ReplicaDb {
                     params![account_id, parent_remote, parent_drive_id, name, now_str],
                 )?;
                 let new_id = tx.last_insert_rowid();
+                tx.execute(
+                    "UPDATE items SET born_local = 1 WHERE local_id = ?1",
+                    params![new_id],
+                )?;
                 tx.execute(
                     "INSERT OR REPLACE INTO dirents (parent_local_id, display_name, child_local_id)
                      VALUES (?1, ?2, ?3)",
@@ -392,11 +400,14 @@ impl ReplicaDb {
             kind: String,
             size: Option<i64>,
             can_rename: i32,
+            can_trash: i32,
+            born_local: i32,
         }
 
         let src: RenameSourceRow = tx
             .query_row(
-                "SELECT i.local_id, i.remote_file_id, i.drive_id, i.kind, i.size, i.can_rename
+                "SELECT i.local_id, i.remote_file_id, i.drive_id, i.kind, i.size, i.can_rename,
+                        i.can_trash, i.born_local
                  FROM dirents d JOIN items i ON i.local_id = d.child_local_id
                  WHERE d.parent_local_id = ?1 AND d.display_name = ?2",
                 params![old_parent.0, old_name],
@@ -408,6 +419,8 @@ impl ReplicaDb {
                         kind: r.get(3)?,
                         size: r.get(4)?,
                         can_rename: r.get(5)?,
+                        can_trash: r.get(6)?,
+                        born_local: r.get(7)?,
                     })
                 },
             )
@@ -431,6 +444,8 @@ impl ReplicaDb {
             kind: src_kind,
             size: src_size,
             can_rename: src_can_rename,
+            can_trash: src_can_trash,
+            born_local: src_born_local,
         } = src;
         if src_drive_id != new_parent_drive_id {
             return Err(CoreError::CrossScopeUnsupported(format!(
@@ -499,8 +514,27 @@ impl ReplicaDb {
                 });
             }
 
-            // Case A: Atomic safe-save — local-only file replacing an established file!
-            if src_remote.is_none()
+            // A file created on this machine that was already uploaded (the rename arrived
+            // after the settle window) still counts as a save of the target, provided its bytes
+            // are still on local disk (dirty marker or generation blob) and it may be trashed.
+            // Decided by provenance, never by elapsed time.
+            let src_uploaded_local_save = src_remote.is_some()
+                && src_born_local != 0
+                && src_can_trash != 0
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dirty_markers WHERE local_id = ?1)
+                         OR EXISTS(
+                             SELECT 1 FROM generations g
+                             JOIN blobs b ON b.blob_id = g.blob_id
+                             WHERE g.local_id = ?1
+                               AND g.gen_num = (SELECT MAX(gen_num) FROM generations WHERE local_id = ?1)
+                         )",
+                    params![src_id],
+                    |r| r.get::<_, bool>(0),
+                )?;
+
+            // Case A: Atomic safe-save — a locally created file replacing an established file!
+            if (src_remote.is_none() || src_uploaded_local_save)
                 && dst_remote.is_some()
                 && src_kind == "file"
                 && dst_kind == "file"
@@ -570,8 +604,12 @@ impl ReplicaDb {
                         params![dst_id],
                         |r| r.get(0),
                     )?;
+                    // `'dirty'` keeps the blob out of LRU eviction until `dst`'s upload is acked
+                    // (it may already be `'cached'` if `src` was uploaded before the rename).
                     tx.execute(
-                        "UPDATE blobs SET local_id = ?2 WHERE blob_id = ?1",
+                        "UPDATE blobs
+                         SET local_id = ?2, state = 'dirty', content_rev = NULL, content_checksum = NULL
+                         WHERE blob_id = ?1",
                         params![blob_id, dst_id],
                     )?;
                     tx.execute(
@@ -607,7 +645,21 @@ impl ReplicaDb {
                     "DELETE FROM generations WHERE local_id = ?1",
                     params![src_id],
                 )?;
-                tx.execute("DELETE FROM items WHERE local_id = ?1", params![src_id])?;
+                if src_remote.is_none() {
+                    tx.execute("DELETE FROM items WHERE local_id = ?1", params![src_id])?;
+                } else {
+                    // `src` already exists on Drive: its bytes now belong to `dst`, so trash the
+                    // uploaded temp remotely instead of leaving a stray file (Invariant 4).
+                    tx.execute(
+                        "UPDATE items SET trashed = 1, updated_at = ?2 WHERE local_id = ?1",
+                        params![src_id, now_str],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO operations (op_id, op_type, local_id, not_before, created_at, updated_at)
+                         VALUES (?1, 'trash', ?2, ?3, ?4, ?4)",
+                        params![Uuid::new_v4().to_string(), src_id, not_before, now_str],
+                    )?;
+                }
 
                 tx.commit()?;
                 return Ok(RenameResult {

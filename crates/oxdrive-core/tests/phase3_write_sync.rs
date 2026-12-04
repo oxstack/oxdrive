@@ -1023,3 +1023,135 @@ async fn resumable_upload_resumes_conflict_copy_dedups_pruned_base_recovers_and_
         );
     }
 }
+
+/// Invariant 3 without a clock: a temp file created on this machine is written, closed, and
+/// already uploaded (the rename arrives AFTER the settle window). Renaming it over an
+/// established file must still be a content update of that file: same Drive ID, new bytes,
+/// and the uploaded temp is trashed remotely.
+#[tokio::test]
+async fn late_rename_of_uploaded_local_temp_preserves_target_drive_id() {
+    use chrono::{Duration, Utc};
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("replica.sqlite");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let drive = Arc::new(FakeDrive::new("late-rename@example.com"));
+    let db = Arc::new(Mutex::new(ReplicaDb::open(&db_path).unwrap()));
+    let sync = SyncEngine::new(drive.clone(), db.clone(), "default");
+    let seeded = drive.seed_file(
+        None,
+        "report.txt",
+        "text/plain",
+        vec![drive.root_id().to_string()],
+        Bytes::from_static(b"original-v1"),
+        false,
+    );
+    sync.sync_once().await.unwrap();
+
+    let worker = Arc::new(
+        UploadWorker::new(
+            drive.clone(),
+            db.clone(),
+            tmp.path().join("blobs"),
+            tmp.path().join("staging"),
+            3,
+        )
+        .unwrap(),
+    );
+    let t0 = Utc::now();
+
+    // Temp file created, written, fsynced and closed at t0.
+    let temp = {
+        let mut g = db.lock().unwrap();
+        let item = g
+            .local_create_file_at("default", LocalItemId::ROOT, ".report.txt.tmp", 3, t0)
+            .unwrap();
+        let wp = work_dir.join(format!("work-{}", item.local_id.0));
+        std::fs::write(&wp, b"saved-v2").unwrap();
+        g.mark_open_for_write_at(
+            item.local_id,
+            wp.to_str().unwrap(),
+            &ContentVersion::default(),
+            t0,
+        )
+        .unwrap();
+        g.mark_dirty_fsync_at(
+            item.local_id,
+            wp.to_str().unwrap(),
+            &ContentVersion::default(),
+            8,
+            t0,
+        )
+        .unwrap();
+        g.mark_dirty_closed_at(item.local_id, 8, 3, t0).unwrap();
+        item
+    };
+
+    // The settle window passes before the rename: the temp is uploaded as its own file.
+    for s in [4, 8] {
+        worker
+            .drain_once_at(t0 + Duration::seconds(s), false)
+            .await
+            .unwrap();
+    }
+    let temp_remote = db
+        .lock()
+        .unwrap()
+        .get_item(temp.local_id)
+        .unwrap()
+        .unwrap()
+        .remote_file_id
+        .expect("temp was uploaded before the late rename");
+
+    // Late rename over the established target.
+    db.lock()
+        .unwrap()
+        .local_rename_at(
+            LocalItemId::ROOT,
+            ".report.txt.tmp",
+            LocalItemId::ROOT,
+            "report.txt",
+            3,
+            t0 + Duration::seconds(10),
+        )
+        .unwrap();
+    for s in [14, 18, 22] {
+        worker
+            .drain_once_at(t0 + Duration::seconds(s), false)
+            .await
+            .unwrap();
+    }
+
+    let live = drive.snapshot_live_files();
+    assert_eq!(
+        drive.get_body(&seeded.id).as_deref(),
+        Some(&b"saved-v2"[..]),
+        "target must receive the saved bytes as a new revision of the SAME Drive file"
+    );
+    assert!(
+        live.contains_key(&seeded.id),
+        "established target must keep its Drive ID (not be trashed)"
+    );
+    assert!(
+        !live.contains_key(&temp_remote),
+        "the uploaded temp must be trashed remotely"
+    );
+    assert_eq!(
+        live.len(),
+        1,
+        "no stray files may remain: {:?}",
+        live.keys()
+    );
+
+    let local = db
+        .lock()
+        .unwrap()
+        .resolve_path("/report.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(local.remote_file_id.as_deref(), Some(seeded.id.as_str()));
+    let st = db.lock().unwrap().stats().unwrap();
+    assert_eq!(st.dirty_files + st.pending_operations, 0);
+}
