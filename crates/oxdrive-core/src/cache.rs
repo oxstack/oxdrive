@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,16 +90,36 @@ struct InFlightDownload {
     staging_path: PathBuf,
     state: Mutex<FrontierState>,
     notify: Notify,
+    active_readers: AtomicUsize,
+    cancelled: AtomicBool,
+    cancel_notify: Notify,
+    is_pinned: bool,
 }
 
 /// Handle returned to readers for progressive whole-file hydration.
 /// Reads block only until the download frontier passes `offset + len`.
+/// Dropping the last handle for an unpinned download cancels the background stream cleanly.
 pub struct ProgressiveReadHandle {
     inner: ProgressiveInner,
 }
 
+impl Drop for ProgressiveReadHandle {
+    fn drop(&mut self) {
+        if let ProgressiveInner::Streaming { download, .. } = &self.inner {
+            let prev = download.active_readers.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 && !download.is_pinned {
+                let completed = download.state.lock().unwrap().completed;
+                if !completed {
+                    download.cancelled.store(true, Ordering::Release);
+                    download.cancel_notify.notify_waiters();
+                }
+            }
+        }
+    }
+}
+
 enum ProgressiveInner {
-    Cached(ContentLease),
+    Cached(Option<ContentLease>),
     Streaming {
         download: Arc<InFlightDownload>,
         leases: Arc<LeaseRegistry>,
@@ -112,7 +132,10 @@ impl ProgressiveReadHandle {
     /// Never returns zeros or silently truncated data on download failure (Invariant 7).
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         match &self.inner {
-            ProgressiveInner::Cached(lease) => read_file_slice(lease.path(), offset, len),
+            ProgressiveInner::Cached(lease) => {
+                let lease = lease.as_ref().expect("cached lease present");
+                read_file_slice(lease.path(), offset, len)
+            }
             ProgressiveInner::Streaming {
                 download,
                 leases,
@@ -168,9 +191,9 @@ impl ProgressiveReadHandle {
     }
 
     /// Awaits full completion of the download and returns a pinned `ContentLease`.
-    pub async fn wait_for_lease(self) -> Result<ContentLease> {
-        match self.inner {
-            ProgressiveInner::Cached(lease) => Ok(lease),
+    pub async fn wait_for_lease(mut self) -> Result<ContentLease> {
+        match &mut self.inner {
+            ProgressiveInner::Cached(lease) => Ok(lease.take().expect("cached lease present")),
             ProgressiveInner::Streaming {
                 download, leases, ..
             } => loop {
@@ -249,6 +272,7 @@ impl HydrationCache {
     ) -> Result<Self> {
         std::fs::create_dir_all(&blobs_dir)?;
         std::fs::create_dir_all(&staging_dir)?;
+        cleanup_orphaned_staging(&staging_dir);
         let (progress_tx, _) = broadcast::channel(256);
         Ok(Self {
             drive,
@@ -302,6 +326,61 @@ impl HydrationCache {
         Ok(self.blobs_dir.join(&blob.rel_path).exists())
     }
 
+    /// Serves a small byte range directly via HTTP Range request (for sniff-budget head reads
+    /// and seek-to-end trailers on zip/mp4/PDF) without starting a full-file download.
+    /// Hits the local cache immediately if already hydrated.
+    pub async fn read_range(&self, item: &ItemRecord, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if item.kind != ItemKind::File {
+            return Err(CoreError::PermissionDenied(format!(
+                "item {} is not a downloadable binary file",
+                item.local_id
+            )));
+        }
+        if !item.capabilities.can_download {
+            return Err(CoreError::PermissionDenied(format!(
+                "download disallowed for item {}",
+                item.local_id
+            )));
+        }
+
+        let version = item.content_version();
+        {
+            let mut db = self.db.lock().unwrap();
+            if let Some(blob) = db.find_cached_blob(item.local_id, &version)? {
+                let full_path = self.blobs_dir.join(&blob.rel_path);
+                if full_path.exists() {
+                    let _ = db.touch_blob(&blob.blob_id);
+                    let _lease = self.leases.acquire(blob.blob_id, full_path.clone());
+                    return read_file_slice(&full_path, offset, len);
+                }
+            }
+        }
+
+        let remote_id = item.remote_file_id.as_deref().ok_or_else(|| {
+            CoreError::NotFound(format!("item {} has no remote id", item.local_id))
+        })?;
+        if let Some(total) = item.size
+            && offset >= total
+        {
+            return Ok(Vec::new());
+        }
+        let end_inclusive = match item.size {
+            Some(total) if total > 0 => offset
+                .saturating_add(len as u64)
+                .saturating_sub(1)
+                .min(total - 1),
+            _ => offset.saturating_add(len as u64).saturating_sub(1),
+        };
+        let bytes = self
+            .drive
+            .download_range(remote_id, offset, end_inclusive)
+            .await?;
+        Ok(bytes.to_vec())
+    }
+
     /// Opens a progressive read handle for `item`.
     /// - If already cached, returns a leased `Cached` handle immediately.
     /// - Otherwise coalesces into one sequential streaming download per `(item_id, content_version)`.
@@ -330,7 +409,7 @@ impl HydrationCache {
                     let _ = db.touch_blob(&blob.blob_id);
                     let lease = self.leases.acquire(blob.blob_id, full_path);
                     return Ok(ProgressiveReadHandle {
-                        inner: ProgressiveInner::Cached(lease),
+                        inner: ProgressiveInner::Cached(Some(lease)),
                     });
                 }
             }
@@ -348,11 +427,17 @@ impl HydrationCache {
             self.check_disk_space(needed)?;
         }
 
+        let is_pinned = {
+            let db = self.db.lock().unwrap();
+            db.effective_policy(item.local_id)? == PinPolicy::Pinned
+        };
+
         // 2. Coalesce with an existing in-flight download for the same (item, version).
         let key = (item.local_id, version.clone());
         let (download, is_initiator) = {
             let mut map = self.in_flight.lock().unwrap();
             if let Some(existing) = map.get(&key) {
+                existing.active_readers.fetch_add(1, Ordering::AcqRel);
                 (Arc::clone(existing), false)
             } else {
                 let staging_path = self.staging_dir.join(format!(
@@ -369,6 +454,10 @@ impl HydrationCache {
                         final_lease: None,
                     }),
                     notify: Notify::new(),
+                    active_readers: AtomicUsize::new(1),
+                    cancelled: AtomicBool::new(false),
+                    cancel_notify: Notify::new(),
+                    is_pinned,
                 });
                 map.insert(key.clone(), Arc::clone(&dl));
                 (dl, true)
@@ -473,7 +562,29 @@ async fn run_streaming_download(
     let mut written: u64 = 0;
     let started_at = Instant::now();
 
-    while let Some(chunk_res) = rx.recv().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = dl.cancel_notify.notified() => {
+                if dl.cancelled.load(Ordering::Acquire) {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "unpinned download cancelled after last reader closed",
+                    )));
+                }
+                continue;
+            }
+            item_chunk = rx.recv() => item_chunk,
+        };
+        let Some(chunk_res) = next else {
+            break;
+        };
+        if dl.cancelled.load(Ordering::Acquire) {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "unpinned download cancelled after last reader closed",
+            )));
+        }
         let chunk = chunk_res?;
         file.write_all(&chunk)?;
         hasher.update(&chunk);
@@ -538,7 +649,7 @@ async fn run_streaming_download(
     std::fs::rename(&dl.staging_path, &final_path)?;
     fsync_dir(&target_dir)?;
 
-    {
+    let superseded_paths = {
         let mut guard = db.lock().unwrap();
         let blob_state = if guard.effective_policy(local_id)? == PinPolicy::Pinned {
             "pinned"
@@ -556,6 +667,19 @@ async fn run_streaming_download(
             state: blob_state.into(),
             last_accessed: Utc::now(),
         })?;
+        // Clean up superseded older versions for this item (cached OR pinned) if unleased.
+        let old = guard.list_superseded_blobs(local_id, &blob_id)?;
+        let mut to_remove = Vec::new();
+        for b in old {
+            if !leases.is_leased(&b.blob_id) {
+                guard.delete_blob_row(&b.blob_id)?;
+                to_remove.push(blobs_dir.join(&b.rel_path));
+            }
+        }
+        to_remove
+    };
+    for old_path in superseded_paths {
+        let _ = std::fs::remove_file(old_path);
     }
 
     // Acquire an anchor lease BEFORE running LRU eviction so the newly hydrated
@@ -623,6 +747,17 @@ fn read_file_slice(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
     }
     buf.truncate(total);
     Ok(buf)
+}
+
+fn cleanup_orphaned_staging(staging_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(staging_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("hydrate-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn fsync_dir(dir: &Path) -> Result<()> {

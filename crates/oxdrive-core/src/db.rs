@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::drive::DriveFile;
@@ -201,6 +201,20 @@ impl ReplicaDb {
         }
         let conn = Connection::open(path)?;
         Self::init(conn)
+    }
+
+    /// Opens a concurrent read-only WAL connection (used by the FUSE3 VFS so metadata lookups
+    /// never block behind the daemon's single SQLite writer).
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -489,18 +503,74 @@ impl ReplicaDb {
         Ok(None)
     }
 
-    /// Reconciles `dirents` for all items of `account_id` in one transaction.
-    /// Preserves previously assigned disambiguated names when `(parent, raw_name)` is unchanged.
+    /// After a **100%-complete** full crawl from page 1 to EOF (never on a failed or partial crawl!),
+    /// marks remote-origin items not seen in the complete crawl as trashed and removes their stale
+    /// dirents. Required for convergence after an expired `410` Changes page token re-crawl.
+    pub fn mark_unseen_remote_items_trashed(
+        &mut self,
+        account_id: &str,
+        seen_remote_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<LocalItemId>> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT local_id, remote_file_id FROM items
+                 WHERE account_id = ?1
+                   AND local_id != 1
+                   AND created_local_only = 0
+                   AND trashed = 0
+                   AND remote_file_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let mut removed = Vec::new();
+        for (local_id, remote_id) in existing {
+            if !seen_remote_ids.contains(&remote_id) {
+                tx.execute(
+                    "UPDATE items SET trashed = 1, updated_at = ?2 WHERE local_id = ?1",
+                    params![local_id, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM dirents WHERE child_local_id = ?1",
+                    params![local_id],
+                )?;
+                removed.push(LocalItemId(local_id));
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Reconciles `dirents` for all items of `account_id` in one transaction (used after bootstrap).
+    /// Removes stale dirents for trashed items or items moved under unknown/inaccessible parents,
+    /// while preserving previously assigned disambiguated names when `(parent, raw_name)` is unchanged.
     pub fn reconcile_dirents(&mut self, account_id: &str) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // Drop dirents for trashed items or items whose parent changed.
+        // Drop dirents for trashed items OR items whose parent no longer resolves locally.
         tx.execute(
             "DELETE FROM dirents
              WHERE child_local_id IN (
-                 SELECT local_id FROM items WHERE account_id = ?1 AND trashed = 1
+                 SELECT c.local_id
+                 FROM items c
+                 LEFT JOIN items p
+                   ON p.account_id = c.account_id
+                  AND p.remote_file_id = c.parent_remote_id
+                  AND p.trashed = 0
+                 WHERE c.account_id = ?1
+                   AND c.local_id != 1
+                   AND (c.trashed = 1 OR p.local_id IS NULL)
              )",
             params![account_id],
         )?;
@@ -537,42 +607,114 @@ impl ReplicaDb {
         };
 
         for (child_id, parent_id, kind, mime_type, raw_name, remote_id) in candidates {
-            let desired_base = desired_display_name(&kind, &mime_type, &raw_name);
+            reconcile_single_dirent_tx(
+                &tx,
+                child_id,
+                parent_id,
+                &kind,
+                &mime_type,
+                &raw_name,
+                remote_id.as_deref(),
+            )?;
+        }
 
-            let existing: Option<(i64, String)> = tx
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Incrementally reconciles `dirents` ONLY for the given changed item IDs (and any direct
+    /// children of changed folders), avoiding a full-table scan on every Changes poll.
+    pub fn reconcile_dirents_for_items(
+        &mut self,
+        account_id: &str,
+        changed_ids: &[LocalItemId],
+    ) -> Result<()> {
+        if changed_ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut to_reconcile: Vec<i64> = changed_ids.iter().map(|id| id.0).collect();
+        for &cid in changed_ids {
+            let remote_id: Option<String> = tx
                 .query_row(
-                    "SELECT parent_local_id, display_name FROM dirents WHERE child_local_id = ?1",
-                    params![child_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "SELECT remote_file_id FROM items WHERE local_id = ?1 AND kind = 'folder'",
+                    params![cid.0],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(folder_rid) = remote_id {
+                let mut stmt = tx.prepare(
+                    "SELECT local_id FROM items WHERE account_id = ?1 AND parent_remote_id = ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![account_id, folder_rid], |r| r.get::<_, i64>(0))?;
+                for r in rows {
+                    to_reconcile.push(r?);
+                }
+            }
+        }
+        to_reconcile.sort_unstable();
+        to_reconcile.dedup();
+
+        struct DirentCandidate {
+            parent_id: Option<i64>,
+            kind: String,
+            mime_type: String,
+            raw_name: String,
+            remote_id: Option<String>,
+            trashed: i32,
+        }
+
+        for child_id in to_reconcile {
+            if child_id == LocalItemId::ROOT.0 {
+                continue;
+            }
+            let row = tx
+                .query_row(
+                    "SELECT p.local_id, c.kind, c.mime_type, c.raw_name, c.remote_file_id, c.trashed
+                     FROM items c
+                     LEFT JOIN items p
+                       ON p.account_id = c.account_id
+                      AND p.remote_file_id = c.parent_remote_id
+                      AND p.trashed = 0
+                     WHERE c.local_id = ?1 AND c.account_id = ?2",
+                    params![child_id, account_id],
+                    |r| {
+                        Ok(DirentCandidate {
+                            parent_id: r.get(0)?,
+                            kind: r.get(1)?,
+                            mime_type: r.get(2)?,
+                            raw_name: r.get(3)?,
+                            remote_id: r.get(4)?,
+                            trashed: r.get(5)?,
+                        })
+                    },
                 )
                 .optional()?;
 
-            if let Some((cur_parent, cur_name)) = existing {
-                if cur_parent == parent_id
-                    && (cur_name == desired_base
-                        || cur_name
-                            == disambiguated_name(&desired_base, remote_id.as_deref(), child_id))
-                {
-                    // Keep stable display name!
-                    continue;
-                }
+            let Some(cand) = row else {
+                continue;
+            };
+            if cand.trashed != 0 || cand.parent_id.is_none() {
                 tx.execute(
                     "DELETE FROM dirents WHERE child_local_id = ?1",
                     params![child_id],
                 )?;
+                continue;
             }
-
-            let chosen = choose_unique_dirent_name(
+            let parent_id = cand.parent_id.unwrap();
+            reconcile_single_dirent_tx(
                 &tx,
-                parent_id,
-                &desired_base,
-                remote_id.as_deref(),
                 child_id,
-            )?;
-            tx.execute(
-                "INSERT INTO dirents (parent_local_id, display_name, child_local_id)
-                 VALUES (?1, ?2, ?3)",
-                params![parent_id, chosen, child_id],
+                parent_id,
+                &cand.kind,
+                &cand.mime_type,
+                &cand.raw_name,
+                cand.remote_id.as_deref(),
             )?;
         }
 
@@ -769,6 +911,26 @@ impl ReplicaDb {
         self.conn
             .execute("DELETE FROM blobs WHERE blob_id = ?1", params![blob_id])?;
         Ok(())
+    }
+
+    /// Lists all `cached`/`pinned` blobs for `local_id` OTHER than `keep_blob_id`,
+    /// so superseded versions (including superseded pinned blobs) can be removed from disk.
+    pub fn list_superseded_blobs(
+        &self,
+        local_id: LocalItemId,
+        keep_blob_id: &str,
+    ) -> Result<Vec<BlobRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT blob_id, local_id, content_rev, content_checksum, rel_path, size, sha256, state, last_accessed
+             FROM blobs
+             WHERE local_id = ?1 AND blob_id != ?2 AND state IN ('cached', 'pinned')",
+        )?;
+        let rows = stmt.query_map(params![local_id.0, keep_blob_id], row_to_blob)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn total_cached_bytes(&self) -> Result<u64> {
@@ -1039,8 +1201,12 @@ impl ReplicaDb {
     }
 
     /// Lists downloadable `File` items whose effective policy is `Pinned` and whose current
-    /// `ContentVersion` is not yet hydrated on disk.
-    pub fn list_pinned_unhydrated_files(&self, limit: usize) -> Result<Vec<ItemRecord>> {
+    /// `ContentVersion` is not yet hydrated on disk, skipping any IDs currently in retry backoff.
+    pub fn list_pinned_unhydrated_files_excluding(
+        &self,
+        limit: usize,
+        skip_ids: &std::collections::HashSet<LocalItemId>,
+    ) -> Result<Vec<ItemRecord>> {
         let pinned_roots: Vec<(i64, i32)> = {
             let mut stmt = self
                 .conn
@@ -1061,7 +1227,7 @@ impl ReplicaDb {
                 if pending.len() >= limit {
                     return Ok(pending);
                 }
-                if !seen.insert(id) {
+                if skip_ids.contains(&id) || !seen.insert(id) {
                     continue;
                 }
                 let Some(item) = self.get_item(id)? else {
@@ -1082,6 +1248,10 @@ impl ReplicaDb {
             }
         }
         Ok(pending)
+    }
+
+    pub fn list_pinned_unhydrated_files(&self, limit: usize) -> Result<Vec<ItemRecord>> {
+        self.list_pinned_unhydrated_files_excluding(limit, &std::collections::HashSet::new())
     }
 
     fn collect_subtree_ids(
@@ -1193,6 +1363,47 @@ impl ReplicaDb {
             latest_change_seq,
         })
     }
+}
+
+fn reconcile_single_dirent_tx(
+    tx: &rusqlite::Transaction<'_>,
+    child_id: i64,
+    parent_id: i64,
+    kind: &str,
+    mime_type: &str,
+    raw_name: &str,
+    remote_id: Option<&str>,
+) -> Result<()> {
+    let desired_base = desired_display_name(kind, mime_type, raw_name);
+
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT parent_local_id, display_name FROM dirents WHERE child_local_id = ?1",
+            params![child_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((cur_parent, cur_name)) = existing {
+        if cur_parent == parent_id
+            && (cur_name == desired_base
+                || cur_name == disambiguated_name(&desired_base, remote_id, child_id))
+        {
+            return Ok(());
+        }
+        tx.execute(
+            "DELETE FROM dirents WHERE child_local_id = ?1",
+            params![child_id],
+        )?;
+    }
+
+    let chosen = choose_unique_dirent_name(tx, parent_id, &desired_base, remote_id, child_id)?;
+    tx.execute(
+        "INSERT INTO dirents (parent_local_id, display_name, child_local_id)
+         VALUES (?1, ?2, ?3)",
+        params![parent_id, chosen, child_id],
+    )?;
+    Ok(())
 }
 
 fn upsert_remote_file_tx(
