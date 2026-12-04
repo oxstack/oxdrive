@@ -76,7 +76,7 @@ impl AppPaths {
 }
 
 /// User-supplied Google Cloud OAuth 2.0 Desktop application credentials.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthClientConfig {
     pub client_id: String,
     #[serde(default)]
@@ -85,7 +85,17 @@ pub struct OAuthClientConfig {
     pub scopes: Vec<String>,
 }
 
-fn default_scopes() -> Vec<String> {
+impl Default for OAuthClientConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: None,
+            scopes: default_scopes(),
+        }
+    }
+}
+
+pub fn default_scopes() -> Vec<String> {
     // Email is retrieved from `about.get(fields=user)`; `userinfo.email` is unnecessary.
     vec!["https://www.googleapis.com/auth/drive".to_string()]
 }
@@ -168,11 +178,45 @@ impl Config {
         self.oauth
             .clone()
             .filter(|o| !o.client_id.trim().is_empty())
+            .map(|mut o| {
+                if o.scopes.is_empty() {
+                    o.scopes = default_scopes();
+                }
+                o
+            })
             .ok_or_else(|| {
                 CoreError::Config(
                     "missing Google OAuth client_id; set OXDRIVE_CLIENT_ID or run `oxdrive auth configure --client-id <ID>`"
                         .into(),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_oauth_config_includes_drive_scope() {
+        let cfg = OAuthClientConfig::default();
+        assert_eq!(cfg.scopes, vec!["https://www.googleapis.com/auth/drive"]);
+    }
+
+    #[test]
+    fn resolve_oauth_heals_empty_scopes_from_config_file() {
+        let cfg = Config {
+            oauth: Some(OAuthClientConfig {
+                client_id: "test-client.apps.googleusercontent.com".into(),
+                client_secret: None,
+                scopes: Vec::new(),
+            }),
+            ..Config::default()
+        };
+        let resolved = cfg.resolve_oauth().unwrap();
+        assert_eq!(
+            resolved.scopes,
+            vec!["https://www.googleapis.com/auth/drive"]
+        );
     }
 }

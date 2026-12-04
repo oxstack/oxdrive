@@ -290,7 +290,12 @@ impl OAuthClient {
 
     pub fn build_authorize_url(&self, redirect_uri: &str, pkce: &PkceChallenge) -> Result<Url> {
         let mut url = Url::parse(&self.auth_endpoint)?;
-        let scope = self.config.scopes.join(" ");
+        let scopes = if self.config.scopes.is_empty() {
+            crate::config::default_scopes()
+        } else {
+            self.config.scopes.clone()
+        };
+        let scope = scopes.join(" ");
         url.query_pairs_mut()
             .append_pair("client_id", &self.config.client_id)
             .append_pair("redirect_uri", redirect_uri)
