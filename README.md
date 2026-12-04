@@ -19,12 +19,19 @@ Requires Rust, `libfuse3`, `sqlite3`, and a running OS keyring daemon (`gnome-ke
 ./install.sh
 ```
 
-Configure your Google OAuth Desktop client and sign in:
+Sign in with Google (official release binaries ship with OXDrive's built-in Early Alpha OAuth app; during Alpha, click **Advanced → Go to OXDrive** on Google's unverified-app screen, or configure your own Desktop client ID with `oxdrive auth configure`):
+
+```bash
+oxdrive auth login
+oxdrive-ui
+```
+
+Running over SSH or from another device? `oxdrive auth login` also accepts pasting the redirected `127.0.0.1:.../callback?...` URL directly into the terminal.
+
+To bring your own Google Cloud OAuth Desktop client instead:
 
 ```bash
 oxdrive auth configure --client-id <YOUR_CLIENT_ID> --client-secret <YOUR_CLIENT_SECRET>
-oxdrive auth login
-oxdrive-ui
 ```
 
 To mount read-only while testing:

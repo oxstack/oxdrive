@@ -26,6 +26,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binaries
+        env:
+          OXDRIVE_DEFAULT_CLIENT_ID: ${{ secrets.OXDRIVE_DEFAULT_CLIENT_ID }}
+          OXDRIVE_DEFAULT_CLIENT_SECRET: ${{ secrets.OXDRIVE_DEFAULT_CLIENT_SECRET }}
         run: cargo build --release -p oxdrive-cli -p oxdrive-daemon -p oxdrive-ui
 
       - name: Package archive and SHA256SUMS

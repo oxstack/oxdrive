@@ -1052,14 +1052,46 @@ async fn handle_auth(command: AuthCommand, paths: &AppPaths) -> Result<()> {
             let cfg = Config::load_or_default(&config_path)?;
             let oauth_cfg = cfg.resolve_oauth()?;
             let oauth = OAuthClient::new(oauth_cfg);
+            let is_ssh = std::env::var_os("SSH_CLIENT").is_some()
+                || std::env::var_os("SSH_CONNECTION").is_some()
+                || std::env::var_os("SSH_TTY").is_some();
+
+            // Allow pasting the redirected `127.0.0.1:.../callback?...` URL over stdin for SSH
+            // or remote-browser logins while simultaneously listening on loopback!
+            let (manual_tx, manual_rx) = tokio::sync::mpsc::channel::<String>(4);
+            std::thread::spawn(move || {
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                while let Ok(n) = stdin.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    if manual_tx.blocking_send(std::mem::take(&mut line)).is_err() {
+                        break;
+                    }
+                }
+            });
 
             let tokens = oauth
-                .login_loopback(|url| {
-                    println!("Open this URL to authorize oxdrive:\n\n  {url}\n");
-                    if !no_browser {
-                        let _ = open_browser(url.as_str());
-                    }
-                })
+                .login_loopback_or_manual(
+                    |url| {
+                        println!("Open this URL to authorize oxdrive:\n\n  {url}\n");
+                        println!(
+                            "Note: during Early Alpha, Google may show an unverified-app notice — click Advanced -> Go to OXDrive."
+                        );
+                        if no_browser || is_ssh {
+                            println!(
+                                "After approving in your browser, paste the redirected 127.0.0.1:.../callback?... URL here and press Enter:"
+                            );
+                        } else {
+                            println!(
+                                "Waiting for browser callback on localhost (or paste the redirected 127.0.0.1:.../callback?... URL here):"
+                            );
+                            let _ = open_browser(url.as_str());
+                        }
+                    },
+                    Some(manual_rx),
+                )
                 .await?;
             store.save(&account, &tokens)?;
             println!(

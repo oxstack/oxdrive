@@ -232,6 +232,19 @@ impl OAuthClient {
     where
         F: FnOnce(&Url),
     {
+        self.login_loopback_or_manual(on_authorize_url, None).await
+    }
+
+    /// Runs the local loopback OAuth2 PKCE login flow while optionally also accepting pasted
+    /// redirect URLs over `manual_urls` (for headless/SSH/remote-browser logins).
+    pub async fn login_loopback_or_manual<F>(
+        &self,
+        on_authorize_url: F,
+        mut manual_urls: Option<tokio::sync::mpsc::Receiver<String>>,
+    ) -> Result<TokenSet>
+    where
+        F: FnOnce(&Url),
+    {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
@@ -239,7 +252,37 @@ impl OAuthClient {
         let auth_url = self.build_authorize_url(&redirect_uri, &pkce)?;
         on_authorize_url(&auth_url);
 
-        let code = await_loopback_code(listener, &pkce.state).await?;
+        let code = match manual_urls.take() {
+            None => await_loopback_code(listener, &pkce.state).await?,
+            Some(mut rx) => {
+                let expected = pkce.state.clone();
+                let loopback = await_loopback_code(listener, &expected);
+                tokio::pin!(loopback);
+
+                loop {
+                    tokio::select! {
+                        res = &mut loopback => break res?,
+                        maybe_line = rx.recv() => {
+                            let Some(line) = maybe_line else {
+                                // Stdin closed (e.g. non-interactive daemon/UI launch); keep waiting on loopback.
+                                break loopback.await?;
+                            };
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match parse_callback_code(trimmed, &expected) {
+                                Ok(code) => break code,
+                                Err(err) => {
+                                    eprintln!("Invalid callback URL ({err}). Paste the full 127.0.0.1:.../callback?... URL:");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
         self.exchange_code(&code, &redirect_uri, &pkce.verifier)
             .await
     }
@@ -345,6 +388,38 @@ async fn parse_token_response(
     })
 }
 
+/// Parses an OAuth callback URL (with or without `http://`, or a bare `/callback?...` or
+/// `state=...&code=...` query string), validates `state`, and returns the authorization `code`.
+pub fn parse_callback_code(raw: &str, expected_state: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Url::parse(trimmed)?
+    } else if trimmed.starts_with('/') {
+        Url::parse(&format!("http://127.0.0.1{trimmed}"))?
+    } else if trimmed.starts_with('?') {
+        Url::parse(&format!("http://127.0.0.1/callback{trimmed}"))?
+    } else if trimmed.contains("code=") && !trimmed.contains('/') {
+        Url::parse(&format!("http://127.0.0.1/callback?{trimmed}"))?
+    } else {
+        Url::parse(&format!("http://{trimmed}"))?
+    };
+
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    if let Some(err) = params.get("error") {
+        return Err(CoreError::Auth(format!("OAuth error from Google: {err}")));
+    }
+    let state = params
+        .get("state")
+        .ok_or_else(|| CoreError::Auth("missing OAuth state parameter".into()))?;
+    if state != expected_state {
+        return Err(CoreError::Auth("OAuth state mismatch".into()));
+    }
+    params
+        .get("code")
+        .cloned()
+        .ok_or_else(|| CoreError::Auth("missing OAuth authorization code".into()))
+}
+
 async fn await_loopback_code(listener: TcpListener, expected_state: &str) -> Result<String> {
     let (mut stream, _) = listener.accept().await?;
     let mut buf = vec![0u8; 4096];
@@ -356,45 +431,26 @@ async fn await_loopback_code(listener: TcpListener, expected_state: &str) -> Res
         .nth(1)
         .ok_or_else(|| CoreError::Auth("malformed OAuth loopback request".into()))?;
 
-    let parsed = Url::parse(&format!("http://127.0.0.1{path}"))?;
-    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-
-    if let Some(err) = params.get("error") {
-        let _ = write_http_response(
-            &mut stream,
-            "400 Bad Request",
-            "<h1>oxdrive authentication cancelled</h1><p>You may close this tab.</p>",
-        )
-        .await;
-        return Err(CoreError::Auth(format!("OAuth error from Google: {err}")));
+    match parse_callback_code(path, expected_state) {
+        Ok(code) => {
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                "<h1>oxdrive authenticated</h1><p>You can close this window and return to your terminal.</p>",
+            )
+            .await;
+            Ok(code)
+        }
+        Err(err) => {
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "<h1>oxdrive authentication failed</h1><p>Please check your terminal and retry login.</p>",
+            )
+            .await;
+            Err(err)
+        }
     }
-
-    let state = params
-        .get("state")
-        .ok_or_else(|| CoreError::Auth("missing OAuth state parameter".into()))?;
-    if state != expected_state {
-        let _ = write_http_response(
-            &mut stream,
-            "400 Bad Request",
-            "<h1>Invalid OAuth state</h1><p>State mismatch; please retry login.</p>",
-        )
-        .await;
-        return Err(CoreError::Auth("OAuth state mismatch".into()));
-    }
-
-    let code = params
-        .get("code")
-        .cloned()
-        .ok_or_else(|| CoreError::Auth("missing OAuth authorization code".into()))?;
-
-    let _ = write_http_response(
-        &mut stream,
-        "200 OK",
-        "<h1>oxdrive authenticated</h1><p>You can close this window and return to your terminal.</p>",
-    )
-    .await;
-
-    Ok(code)
 }
 
 async fn write_http_response(
@@ -415,6 +471,77 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn parses_pasted_callback_urls_with_and_without_scheme() {
+        let st = "state-123";
+        assert_eq!(
+            parse_callback_code(
+                "http://127.0.0.1:41177/callback?state=state-123&code=abc",
+                st
+            )
+            .unwrap(),
+            "abc"
+        );
+        assert_eq!(
+            parse_callback_code(
+                "127.0.0.1:41177/callback?state=state-123&iss=https://accounts.google.com&code=xyz",
+                st
+            )
+            .unwrap(),
+            "xyz"
+        );
+        assert_eq!(
+            parse_callback_code("/callback?state=state-123&code=rel", st).unwrap(),
+            "rel"
+        );
+        assert!(parse_callback_code("127.0.0.1:41177/callback?state=wrong&code=abc", st).is_err());
+        assert!(parse_callback_code("127.0.0.1:41177/callback?error=access_denied", st).is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_callback_completes_ssh_login_without_loopback_hit() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ssh-access",
+                "refresh_token": "ssh-refresh",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+
+        let oauth = OAuthClient::with_endpoints(
+            OAuthClientConfig {
+                client_id: "cid".into(),
+                client_secret: Some("csec".into()),
+                scopes: vec!["https://www.googleapis.com/auth/drive".into()],
+            },
+            "http://example.invalid/auth",
+            format!("{}/token", server.uri()),
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let tokens = oauth
+            .login_loopback_or_manual(
+                |url| {
+                    let state = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "state")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap();
+                    let pasted = format!("127.0.0.1:41177/callback?state={state}&code=ssh-code");
+                    tx.try_send(pasted).unwrap();
+                },
+                Some(rx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "ssh-access");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("ssh-refresh"));
+    }
 
     #[test]
     fn pkce_generates_valid_s256_challenge() {

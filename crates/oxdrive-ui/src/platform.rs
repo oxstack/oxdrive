@@ -45,7 +45,8 @@ pub fn inspect_setup_status() -> SetupStatus {
         .is_some_and(|s| s.contains("client_id") && !s.contains("client_id = \"\""))
         || std::env::var("OXDRIVE_CLIENT_ID")
             .ok()
-            .is_some_and(|v| !v.trim().is_empty());
+            .is_some_and(|v| !v.trim().is_empty())
+        || option_env!("OXDRIVE_DEFAULT_CLIENT_ID").is_some_and(|v| !v.trim().is_empty());
 
     #[cfg(target_os = "linux")]
     let autostart_installed = directories::BaseDirs::new()
