@@ -356,12 +356,14 @@ impl ReplicaDb {
     }
 
     /// Commits a batch of remote `DriveFile` observations in a single SQLite transaction.
-    /// Returns `(local_id, content_changed)` for each processed item.
+    /// Set `emit_changes = false` during initial bootstrap to avoid flooding `local_changes`
+    /// with tens of thousands of rows; record a single `bootstrap_complete` event instead.
     pub fn upsert_remote_batch(
         &mut self,
         account_id: &str,
         files: &[DriveFile],
         cursor_update: Option<&FeedCursor>,
+        emit_changes: bool,
     ) -> Result<Vec<(LocalItemId, bool)>> {
         let now = Utc::now().to_rfc3339();
         let tx = self
@@ -370,7 +372,8 @@ impl ReplicaDb {
 
         let mut results = Vec::with_capacity(files.len());
         for file in files {
-            let (local_id, content_changed) = upsert_remote_file_tx(&tx, account_id, file, &now)?;
+            let (local_id, content_changed) =
+                upsert_remote_file_tx(&tx, account_id, file, &now, emit_changes)?;
             results.push((local_id, content_changed));
         }
 
@@ -396,6 +399,21 @@ impl ReplicaDb {
 
         tx.commit()?;
         Ok(results)
+    }
+
+    pub fn record_local_change(
+        &mut self,
+        local_id: LocalItemId,
+        change_kind: &str,
+        payload: serde_json::Value,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO local_changes (local_id, change_kind, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![local_id.0, change_kind, payload.to_string(), now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Applies an explicit remote removal (from a Changes `removed = true` event) atomically.
@@ -803,6 +821,7 @@ fn upsert_remote_file_tx(
     account_id: &str,
     file: &DriveFile,
     now: &str,
+    emit_changes: bool,
 ) -> Result<(LocalItemId, bool)> {
     let existing: Option<(i64, Option<String>, Option<String>)> = tx
         .query_row(
@@ -913,25 +932,27 @@ fn upsert_remote_file_tx(
         (LocalItemId(tx.last_insert_rowid()), true)
     };
 
-    tx.execute(
-        "INSERT INTO local_changes (local_id, change_kind, payload, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            local_id.0,
-            if file.trashed {
-                "remote_trashed"
-            } else {
-                "remote_upsert"
-            },
-            json!({
-                "remote_file_id": file.id,
-                "trashed": file.trashed,
-                "content_changed": content_changed,
-            })
-            .to_string(),
-            now
-        ],
-    )?;
+    if emit_changes {
+        tx.execute(
+            "INSERT INTO local_changes (local_id, change_kind, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                local_id.0,
+                if file.trashed {
+                    "remote_trashed"
+                } else {
+                    "remote_upsert"
+                },
+                json!({
+                    "remote_file_id": file.id,
+                    "trashed": file.trashed,
+                    "content_changed": content_changed,
+                })
+                .to_string(),
+                now
+            ],
+        )?;
+    }
 
     Ok((local_id, content_changed))
 }

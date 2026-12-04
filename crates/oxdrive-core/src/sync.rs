@@ -62,11 +62,12 @@ impl SyncEngine {
         }
     }
 
-    /// Gap-free `My Drive` crawl:
+    /// Gap-free `My Drive` crawl (resumable per page!):
     /// 1. Fetch `about` and canonical `root` folder ID.
-    /// 2. Capture `startPageToken` BEFORE crawling.
-    /// 3. Flat paginated `files.list` committing each page atomically.
-    /// 4. Reconcile `dirents` deterministically.
+    /// 2. If resuming a `crawling` cursor, reuse its pre-crawl `startPageToken` and
+    ///    `next_page_token`; otherwise capture `startPageToken` BEFORE crawling.
+    /// 3. Flat paginated `files.list` committing each page + `next_page_token` atomically.
+    /// 4. Reconcile `dirents` deterministically and record one `bootstrap_complete` event.
     /// 5. Replay `changes.list` from the captured token and mark cursor `active`.
     pub async fn bootstrap_my_drive(&self) -> Result<SyncOutcome> {
         let about = self.drive.about().await?;
@@ -82,9 +83,27 @@ impl SyncEngine {
             .and_then(|q| q.usage.as_deref())
             .and_then(|s| s.parse::<i64>().ok());
 
-        // Capture startPageToken BEFORE crawling!
-        let start_token = self.drive.get_start_page_token(None).await?;
         let feed_key = self.feed_key();
+        let existing_crawling = {
+            let db = self.db.lock().unwrap();
+            db.load_cursor(&feed_key)?
+                .filter(|c| c.bootstrap_state == "crawling" && c.start_page_token.is_some())
+        };
+
+        let (start_token, mut page_token) = if let Some(cur) = existing_crawling {
+            let tok = cur.start_page_token.unwrap();
+            info!(
+                account = %self.account_id,
+                start_token = %tok,
+                resuming_page = cur.next_page_token.as_deref().unwrap_or("start"),
+                "resuming interrupted My Drive crawl"
+            );
+            (tok, cur.next_page_token)
+        } else {
+            // Capture startPageToken BEFORE crawling!
+            let tok = self.drive.get_start_page_token(None).await?;
+            (tok, None)
+        };
 
         {
             let mut db = self.db.lock().unwrap();
@@ -101,14 +120,14 @@ impl SyncEngine {
                 feed_key: feed_key.clone(),
                 account_id: self.account_id.clone(),
                 start_page_token: Some(start_token.clone()),
-                next_page_token: None,
+                next_page_token: page_token.clone(),
                 bootstrap_state: "crawling".into(),
                 last_synced_at: Some(Utc::now()),
             })?;
         }
 
-        let mut page_token: Option<String> = None;
         let mut crawled_items = 0usize;
+        let mut page_num = 0usize;
 
         loop {
             let page = self
@@ -120,14 +139,38 @@ impl SyncEngine {
                     ..Default::default()
                 })
                 .await?;
+            page_num += 1;
             crawled_items += page.files.len();
+            let next_tok = page.next_page_token.clone();
 
             {
                 let mut db = self.db.lock().unwrap();
-                db.upsert_remote_batch(&self.account_id, &page.files, None)?;
+                let cursor_checkpoint = FeedCursor {
+                    feed_key: feed_key.clone(),
+                    account_id: self.account_id.clone(),
+                    start_page_token: Some(start_token.clone()),
+                    next_page_token: next_tok.clone(),
+                    bootstrap_state: "crawling".into(),
+                    last_synced_at: Some(Utc::now()),
+                };
+                db.upsert_remote_batch(
+                    &self.account_id,
+                    &page.files,
+                    Some(&cursor_checkpoint),
+                    false,
+                )?;
             }
 
-            page_token = page.next_page_token;
+            info!(
+                account = %self.account_id,
+                page = page_num,
+                page_items = page.files.len(),
+                total_crawled = crawled_items,
+                more_pages = next_tok.is_some(),
+                "crawled My Drive page"
+            );
+
+            page_token = next_tok;
             if page_token.is_none() {
                 break;
             }
@@ -136,6 +179,14 @@ impl SyncEngine {
         {
             let mut db = self.db.lock().unwrap();
             db.reconcile_dirents(&self.account_id)?;
+            db.record_local_change(
+                LocalItemId::ROOT,
+                "bootstrap_complete",
+                serde_json::json!({
+                    "account_id": self.account_id,
+                    "crawled_items": crawled_items,
+                }),
+            )?;
         }
 
         // Replay any changes that occurred during the crawl and mark feed active.
@@ -211,7 +262,8 @@ impl SyncEngine {
                     bootstrap_state: state.into(),
                     last_synced_at: Some(Utc::now()),
                 };
-                let upserted = db.upsert_remote_batch(&self.account_id, &upserts, Some(&cursor))?;
+                let upserted =
+                    db.upsert_remote_batch(&self.account_id, &upserts, Some(&cursor), true)?;
                 for (id, changed) in upserted {
                     if changed {
                         invalidated_items.push(id);

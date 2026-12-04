@@ -241,3 +241,49 @@ async fn progressive_hydration_read_honesty_and_lease_protected_lru_eviction() {
     assert!(cache.is_hydrated(&item_b).unwrap());
     drop(lease_b);
 }
+
+#[tokio::test]
+async fn interrupted_paginated_crawl_resumes_from_saved_next_page_token() {
+    let fake = Arc::new(FakeDrive::new("oscar@oxstack.org"));
+    let root = fake.root_id().to_string();
+    for i in 0..5 {
+        fake.seed_file(
+            None,
+            format!("file-{i}.txt"),
+            "text/plain",
+            vec![root.clone()],
+            format!("body-{i}"),
+            false,
+        );
+    }
+
+    // Return 2 items per page, and fail right after page 1 succeeds!
+    fake.set_faults(FaultConfig {
+        max_list_page_size: 2,
+        fail_list_after_pages: Some(1),
+        ..Default::default()
+    });
+
+    let db = Arc::new(Mutex::new(ReplicaDb::open_in_memory().unwrap()));
+    let sync = SyncEngine::new(fake.clone(), db.clone(), "default");
+
+    assert!(sync.sync_once().await.is_err());
+
+    // Page 1's 2 items + checkpointed next_page_token ("2") must be persisted.
+    let cursor = db
+        .lock()
+        .unwrap()
+        .load_cursor("default:user")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cursor.bootstrap_state, "crawling");
+    assert_eq!(cursor.next_page_token.as_deref(), Some("2"));
+
+    // Retry resumes from page 2 (crawling only the remaining 3 items!) and emits 1 bootstrap event.
+    let resumed = sync.sync_once().await.unwrap();
+    assert_eq!(resumed.crawled_items, 3);
+
+    let stats = db.lock().unwrap().stats().unwrap();
+    assert_eq!(stats.dirents, 5);
+    assert_eq!(stats.latest_change_seq, 1);
+}

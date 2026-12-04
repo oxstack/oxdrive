@@ -26,8 +26,12 @@ pub struct FaultConfig {
     pub stream_chunk_size: usize,
     /// Fail the next N change list requests with HTTP 500.
     pub fail_next_changes: usize,
+    /// Maximum items returned per `list_files` page (0 = unlimited).
+    pub max_list_page_size: usize,
     /// Fail the next N `list_files` crawl pages with HTTP 500.
     pub fail_next_list_files: usize,
+    /// Fail a specific 1-based `list_files` call (e.g. fail page 2 after page 1 succeeds).
+    pub fail_list_after_pages: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -289,11 +293,21 @@ impl DriveApi for FakeDrive {
                 message: "injected list_files fault".into(),
             });
         }
+        if let Some(after) = s.faults.fail_list_after_pages {
+            if after == 0 {
+                s.faults.fail_list_after_pages = None;
+                return Err(CoreError::DriveApi {
+                    status: 500,
+                    message: "injected mid-crawl page fault".into(),
+                });
+            }
+            s.faults.fail_list_after_pages = Some(after - 1);
+        }
         let want_shared = params
             .query
             .as_deref()
             .is_some_and(|q| q.contains("sharedWithMe"));
-        let files: Vec<DriveFile> = s
+        let all_files: Vec<DriveFile> = s
             .files
             .values()
             .filter(|e| e.file.id != "fake-root")
@@ -307,9 +321,31 @@ impl DriveApi for FakeDrive {
             })
             .map(|e| e.file.clone())
             .collect();
+
+        let start = params
+            .page_token
+            .as_deref()
+            .and_then(|t| t.parse::<usize>().ok())
+            .unwrap_or(0);
+        let page_cap = if s.faults.max_list_page_size > 0 {
+            s.faults.max_list_page_size
+        } else {
+            params.page_size.unwrap_or(1000) as usize
+        };
+        let end = (start + page_cap).min(all_files.len());
+        let files = if start < all_files.len() {
+            all_files[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let next_page_token = if end < all_files.len() {
+            Some(end.to_string())
+        } else {
+            None
+        };
         Ok(FileListResponse {
             files,
-            next_page_token: None,
+            next_page_token,
             incomplete_search: false,
         })
     }
