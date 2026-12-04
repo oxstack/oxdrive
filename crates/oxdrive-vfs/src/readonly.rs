@@ -649,6 +649,9 @@ mod linux {
             MountOption::DefaultPermissions,
         ];
         info!(mount = %mount_dir.display(), "mounting oxdrive read-only FUSE3 filesystem");
+        let _mount_guard = crate::FUSE_MOUNT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let session = fuser::spawn_mount2(fs, mount_dir, &options)?;
         Ok(MountedReadOnlyFs { session })
     }

@@ -8,6 +8,11 @@ pub mod readonly;
 pub mod trace;
 pub mod writable;
 
+/// Serializes `fuser::spawn_mount2` calls within the same process because `fuser`'s Linux
+/// `fusermount3` helper mutates the process-global working directory (`chdir`) while mounting.
+#[cfg(target_os = "linux")]
+pub(crate) static FUSE_MOUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

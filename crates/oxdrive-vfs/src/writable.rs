@@ -1510,6 +1510,9 @@ mod linux {
             MountOption::DefaultPermissions,
         ];
         info!(mountpoint = %mountpoint.display(), "mounting writable FUSE3 Google Drive");
+        let _mount_guard = crate::FUSE_MOUNT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let session = fuser::spawn_mount2(fs, mountpoint, &options)?;
         let notifier = session.notifier();
         Ok(MountedWritableFs { session, notifier })

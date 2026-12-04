@@ -15,8 +15,11 @@ use oxdrive_vfs::readonly::HydrationPolicy;
 use oxdrive_vfs::writable::spawn_writable_mount;
 use tempfile::tempdir;
 
+static TEST_MOUNT_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_linux_fuse3_writable_mount_e2e_safe_saves_vim_and_crash_recovery() {
+    let _serial = TEST_MOUNT_SERIAL.lock().await;
     if !Path::new("/dev/fuse").exists() {
         if std::env::var("OXDRIVE_REQUIRE_FUSE_TESTS").is_ok() {
             panic!("/dev/fuse unavailable while OXDRIVE_REQUIRE_FUSE_TESTS is set");
@@ -238,6 +241,7 @@ async fn real_linux_fuse3_writable_mount_e2e_safe_saves_vim_and_crash_recovery()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_linux_fuse3_nonblocking_write_open_and_mtime_preservation() {
+    let _serial = TEST_MOUNT_SERIAL.lock().await;
     use oxdrive_core::fake_drive::FaultConfig;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
