@@ -8,7 +8,7 @@ Instructions for any agent (or human) working in this repository.
 
 ## Where the project is
 
-Phases 0–2 implemented and hardened (Mythos pre-Phase-3 audit resolved). Done:
+Phases 0–3 implemented and verified. Done:
 - Phase 0: Workspace scaffold, OAuth2 PKCE + strict keyring store (`OXDRIVE_TOKEN_STORE=file` explicit opt-in only), `DriveApi` + `FakeDrive`, FUSE3 op-trace logger (`oxdrive trace`) with 4 recorded Linux editor traces in `tests/traces/`, GitHub Actions CI, live Drive v3 smoke & concurrency probes confirmed against a real account.
 - Phase 1–2 + Hardening Pass:
   - Non-blocking async FUSE3 `read()` (spawns on Tokio so slow downloads never freeze `ls`/`stat`).
@@ -17,13 +17,18 @@ Phases 0–2 implemented and hardened (Mythos pre-Phase-3 audit resolved). Done:
   - Crawl/change-feed alignment (`corpora=user`, `trashed = false`, collaborator-owned items included, stale dirents deleted on unknown-parent moves).
   - HTTP client timeouts, 429 (`Retry-After`) + 5xx exponential backoff, separate `crawling` -> `replaying` -> `active` states, expired 410 `pageToken` auto-recovery, and streaming `UploadPayload::File` (no whole-file `Vec<u8>` RAM buffering).
   - Per-item retry backoff in `HydrationWorker` (one 403/failing file never throttles pinning), superseded pinned/cached blob cleanup, orphaned staging cleanup on startup, and IPC/mount started before initial crawl.
-  - Seeded randomized property-test simulator (`tests/simulator_invariants.rs`) verifying Section 9 read & pin invariants across 12 seeds.
+- Phase 3 (Writable Linux MVP & Bidirectional Sync):
+  - Migration v4 (`dirty_markers`, `generations`, `operations`, `conflicts`) and local-mutation guards in remote reconciliation.
+  - Settle-window op coalescer (`coalesce.rs`) replay-tested against every trace in `tests/traces/` plus Vim `backupcopy=no` and LibreOffice `.~lock.*#` patterns.
+  - Streaming resumable `UploadWorker` (`uploader.rs`) with `FICLONE` reflink snapshot fallback, strict 4-step crash-safe commit order, pre-generated ID lost-response recovery, pre-upload divergence conflict copies, and post-upload `revisions.list` interleaved-revision recovery (Section 5.4).
+  - Seeded randomized property-test simulator (`tests/simulator_invariants.rs`: 12 read/pin seeds + 16 bidirectional write seeds) plus kill-at-every-failpoint crash-recovery tests (`tests/phase3_write_sync.rs`).
+  - Writable Linux FUSE3 adapter (`oxdrive-vfs/src/writable.rs`) with coherent working files, `O_TRUNC` base-hydration skip, `fsync` dirty markers, atomic-rename inode aliasing, and real Linux FUSE3 + live Vim e2e verification (`tests/fuse_writable.rs`).
+  - Daemon writable mount & `UploadWorker` integration, `oxdrive sync --wait`, `oxdrive conflicts`, and `oxdrive daemon install` (`systemd --user` unit with `fusermount3 -u -z`).
 
 Next, in order:
 
-1. Phase 3: migration v4 (`dirty_markers`, `generations`, `operations`, `conflicts`), settle-window op coalescer replay-tested against `tests/traces/`, streaming resumable uploader + revision-based conflict recovery, writable FUSE3 adapter, `oxdrive conflicts`, `oxdrive sync --wait`, `systemd --user` service install.
-2. Phase 4: Shared Drives, `Shared with me`, shortcuts, and per-operation capability enforcement.
-3. Phase 5: `oxdrive-ui` GPUI app (Linux & macOS) + macOS mount backend.
+1. Phase 4: Shared Drives, `Shared with me`, shortcuts, and per-operation capability enforcement.
+2. Phase 5: `oxdrive-ui` GPUI app (Linux & macOS) + macOS mount backend.
 
 Do not start a later phase's work early. In particular: no shared-drive tables or macOS platform code before their phase.
 

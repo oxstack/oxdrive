@@ -9,6 +9,7 @@ use chrono::Utc;
 use clap::Parser;
 use oxdrive_core::auth::{DEFAULT_ACCOUNT_KEY, HybridTokenStore, OAuthClient};
 use oxdrive_core::cache::HydrationCache;
+use oxdrive_core::coalesce::DEFAULT_SETTLE_SECS;
 use oxdrive_core::db::ReplicaDb;
 use oxdrive_core::drive::{
     AboutResponse, ChangeListResponse, CreateFileMetadata, DriveApi, DriveClient,
@@ -18,9 +19,10 @@ use oxdrive_core::drive::{
 use oxdrive_core::hydrator::HydrationWorker;
 use oxdrive_core::model::{LocalChangeEvent, PinPolicy};
 use oxdrive_core::sync::SyncEngine;
+use oxdrive_core::uploader::UploadWorker;
 use oxdrive_core::{AppPaths, Config};
 use oxdrive_ipc::{
-    ClientFrame, DaemonStatus, DurableEvent, DurableEventKind, EphemeralEvent,
+    ClientFrame, ConflictInfo, DaemonStatus, DurableEvent, DurableEventKind, EphemeralEvent,
     IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, PinRuleInfo, PolicyState, ServerFrame,
     SyncState, TransferDirection, decode_ndjson, encode_ndjson,
 };
@@ -45,6 +47,9 @@ struct Args {
     /// Override mount path from config.toml.
     #[arg(long)]
     mount: Option<PathBuf>,
+    /// Mount Google Drive in read-only mode instead of the Phase 3 writable FUSE3 adapter.
+    #[arg(long)]
+    readonly: bool,
 }
 
 /// Auto-refreshing `DriveApi` wrapper so the daemon stays authenticated across token expiry.
@@ -195,6 +200,7 @@ struct DaemonContext {
     db: Arc<Mutex<ReplicaDb>>,
     cache: Arc<HydrationCache>,
     hydrator: Arc<HydrationWorker>,
+    uploader: Arc<UploadWorker>,
     sync: Arc<SyncEngine>,
     state: RwLock<SyncState>,
     mounted: RwLock<bool>,
@@ -203,15 +209,24 @@ struct DaemonContext {
 
 impl DaemonContext {
     async fn status(&self) -> DaemonStatus {
-        let (account_email, latest_event_seq) = {
+        let (account_email, pending_uploads, conflicts, latest_event_seq) = {
             let db = self.db.lock().unwrap();
             let email = db
                 .get_account(&self.account)
                 .ok()
                 .flatten()
                 .map(|a| a.email);
-            let seq = db.stats().map(|s| s.latest_change_seq).unwrap_or(0);
-            (email, seq)
+            let stats = db.stats().ok();
+            let pending = stats
+                .as_ref()
+                .map(|s| (s.dirty_files + s.pending_operations).max(0) as u64)
+                .unwrap_or(0);
+            let conf = stats
+                .as_ref()
+                .map(|s| s.unresolved_conflicts.max(0) as u64)
+                .unwrap_or(0);
+            let seq = stats.map(|s| s.latest_change_seq).unwrap_or(0);
+            (email, pending, conf, seq)
         };
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
@@ -219,9 +234,9 @@ impl DaemonContext {
             mount_path: self.mount_path.display().to_string(),
             mounted: *self.mounted.read().await,
             sync_state: *self.state.read().await,
-            pending_uploads: 0,
+            pending_uploads,
             active_downloads: self.cache.active_downloads(),
-            conflicts: 0,
+            conflicts,
             latest_event_seq,
         }
     }
@@ -254,6 +269,22 @@ fn change_row_to_durable_event(ev: &LocalChangeEvent) -> DurableEvent {
                 .and_then(|v| v.as_str())
                 .map(String::from),
             policy: pol,
+        }
+    } else if ev.change_kind == "conflict_detected" {
+        DurableEventKind::ConflictDetected {
+            item_id: ev.local_id.as_i64(),
+            path: ev
+                .payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            reason: ev
+                .payload
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("conflict detected")
+                .to_string(),
         }
     } else {
         DurableEventKind::ReplicaUpdated {
@@ -320,6 +351,13 @@ async fn main() -> Result<()> {
         Arc::clone(&cache),
         cfg.max_concurrent_downloads,
     ));
+    let uploader = Arc::new(UploadWorker::new(
+        Arc::clone(&drive),
+        Arc::clone(&db),
+        paths.blobs_dir(),
+        paths.staging_dir(),
+        DEFAULT_SETTLE_SECS,
+    )?);
     let sync = Arc::new(SyncEngine::new(
         Arc::clone(&drive),
         Arc::clone(&db),
@@ -333,6 +371,7 @@ async fn main() -> Result<()> {
         db: Arc::clone(&db),
         cache: Arc::clone(&cache),
         hydrator: Arc::clone(&hydrator),
+        uploader: Arc::clone(&uploader),
         sync: Arc::clone(&sync),
         state: RwLock::new(SyncState::Syncing),
         mounted: RwLock::new(false),
@@ -342,16 +381,38 @@ async fn main() -> Result<()> {
     // Mount FUSE3 and start IPC server BEFORE initial sync so `oxdrive status` is live
     // immediately even during a long first crawl!
     #[cfg(target_os = "linux")]
+    enum ActiveMount {
+        ReadOnly(oxdrive_vfs::readonly::MountedReadOnlyFs),
+        Writable(oxdrive_vfs::writable::MountedWritableFs),
+    }
+
+    #[cfg(target_os = "linux")]
     let mounted_fs = {
-        let m = oxdrive_vfs::readonly::spawn_readonly_mount(
-            &mount_path,
-            Arc::clone(&vfs_read_db),
-            Arc::clone(&cache),
-            tokio::runtime::Handle::current(),
-            oxdrive_vfs::readonly::HydrationPolicy::default(),
-        )?;
+        let active = if args.readonly {
+            ActiveMount::ReadOnly(oxdrive_vfs::readonly::spawn_readonly_mount(
+                &mount_path,
+                Arc::clone(&vfs_read_db),
+                Arc::clone(&cache),
+                tokio::runtime::Handle::current(),
+                oxdrive_vfs::readonly::HydrationPolicy::default(),
+            )?)
+        } else {
+            ActiveMount::Writable(oxdrive_vfs::writable::spawn_writable_mount(
+                &mount_path,
+                args.account.clone(),
+                Arc::clone(&vfs_read_db),
+                Arc::clone(&db),
+                Arc::clone(&cache),
+                Arc::clone(&uploader),
+                paths.blobs_dir(),
+                paths.working_dir(),
+                DEFAULT_SETTLE_SECS,
+                tokio::runtime::Handle::current(),
+                oxdrive_vfs::readonly::HydrationPolicy::default(),
+            )?)
+        };
         *ctx.mounted.write().await = true;
-        Some(m)
+        Some(active)
     };
 
     #[cfg(not(target_os = "linux"))]
@@ -394,14 +455,18 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn bounded background hydration worker for pinned folders/files.
+    // Spawn bounded background hydration worker and streaming upload worker.
     let hydrator_task = Arc::clone(&hydrator).spawn_loop();
+    let uploader_task = Arc::clone(&uploader).spawn_loop();
 
     // Background initial sync + incremental Changes poller.
     let poll_ctx = Arc::clone(&ctx);
     let poll_interval = Duration::from_secs(cfg.poll_interval_secs.max(5));
     #[cfg(target_os = "linux")]
-    let poll_notifier = mounted_fs.as_ref().map(|m| m.notifier());
+    let poll_notifier = mounted_fs.as_ref().map(|m| match m {
+        ActiveMount::ReadOnly(ro) => ro.notifier(),
+        ActiveMount::Writable(rw) => rw.notifier(),
+    });
 
     let poll_task = tokio::spawn(async move {
         // Run initial bootstrap or cursor resume immediately while IPC & mount are already live.
@@ -475,11 +540,15 @@ async fn main() -> Result<()> {
     ipc_task.abort();
     poll_task.abort();
     hydrator_task.abort();
+    uploader_task.abort();
     let _ = std::fs::remove_file(&sock_path);
 
     #[cfg(target_os = "linux")]
     if let Some(m) = mounted_fs {
-        m.unmount();
+        match m {
+            ActiveMount::ReadOnly(ro) => ro.unmount(),
+            ActiveMount::Writable(rw) => rw.unmount(),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = mounted_fs;
@@ -673,6 +742,14 @@ async fn dispatch_request(ctx: &Arc<DaemonContext>, req: IpcRequest) -> IpcRespo
         IpcRequest::SyncNow { wait } => {
             if wait {
                 *ctx.state.write().await = SyncState::Syncing;
+                // Flush all dirty files and queued local mutations immediately before polling Drive!
+                if let Err(e) = ctx.uploader.drain_until_idle(20).await {
+                    *ctx.state.write().await = SyncState::Error;
+                    return IpcResponse::Error {
+                        code: "upload_failed".into(),
+                        message: e.to_string(),
+                    };
+                }
                 match ctx.sync.sync_once().await {
                     Ok(_) => {
                         *ctx.state.write().await = SyncState::Idle;
@@ -688,6 +765,7 @@ async fn dispatch_request(ctx: &Arc<DaemonContext>, req: IpcRequest) -> IpcRespo
                     }
                 }
             } else {
+                ctx.uploader.notify();
                 let sync = Arc::clone(&ctx.sync);
                 let hydrator = Arc::clone(&ctx.hydrator);
                 tokio::spawn(async move {
@@ -696,6 +774,42 @@ async fn dispatch_request(ctx: &Arc<DaemonContext>, req: IpcRequest) -> IpcRespo
                     }
                 });
                 IpcResponse::Ack
+            }
+        }
+        IpcRequest::ListConflicts { include_resolved } => {
+            let db = ctx.db.lock().unwrap();
+            match db.list_conflicts(include_resolved) {
+                Ok(rows) => IpcResponse::Conflicts(
+                    rows.into_iter()
+                        .map(|c| ConflictInfo {
+                            conflict_id: c.conflict_id,
+                            local_id: c.local_id.as_i64(),
+                            path: c.path,
+                            conflict_copy_remote_id: c.conflict_copy_remote_id,
+                            reason: c.reason,
+                            resolved: c.resolved,
+                            created_at: c.created_at,
+                        })
+                        .collect(),
+                ),
+                Err(e) => IpcResponse::Error {
+                    code: "list_conflicts_failed".into(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::ResolveConflict { conflict_id } => {
+            let mut db = ctx.db.lock().unwrap();
+            match db.resolve_conflict(&conflict_id) {
+                Ok(true) => IpcResponse::Ack,
+                Ok(false) => IpcResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("conflict not found: {conflict_id}"),
+                },
+                Err(e) => IpcResponse::Error {
+                    code: "resolve_conflict_failed".into(),
+                    message: e.to_string(),
+                },
             }
         }
         IpcRequest::SubscribeEvents { .. } => IpcResponse::Ack,

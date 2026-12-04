@@ -11,6 +11,7 @@ use oxdrive_core::hydrator::HydrationWorker;
 use oxdrive_core::model::{ItemKind, PinPolicy};
 use oxdrive_core::probe::{run_concurrency_probe, run_smoke_probe};
 use oxdrive_core::sync::SyncEngine;
+use oxdrive_core::uploader::UploadWorker;
 use oxdrive_core::{AppPaths, Config, OAuthClientConfig};
 use oxdrive_ipc::{
     DurableEventKind, EphemeralEvent, IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, ServerFrame,
@@ -73,10 +74,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Trigger an immediate My Drive crawl or incremental Changes poll.
+    /// Trigger an immediate sync (and flush pending local uploads with `--wait`).
     Sync {
+        /// Flush all dirty files and queued local uploads and wait for Drive confirmation.
+        #[arg(long)]
+        wait: bool,
         #[arg(long, default_value = DEFAULT_ACCOUNT_KEY)]
         account: String,
+    },
+    /// Inspect or mark resolved synchronization conflicts.
+    Conflicts {
+        /// Include already resolved conflicts.
+        #[arg(long)]
+        all: bool,
+        /// Mark a specific conflict ID as resolved.
+        #[arg(long)]
+        resolve: Option<String>,
+    },
+    /// Manage the Linux `systemd --user` background daemon service.
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
     },
     /// Open a Google Doc/Sheet/Slide (or any Drive file) in your web browser.
     Open {
@@ -164,6 +182,24 @@ enum DbCommand {
     Stats,
 }
 
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Install the `~/.config/systemd/user/oxdrive.service` unit (cleans stale FUSE mounts on start).
+    Install {
+        /// Path to the `oxdrive-daemon` binary (defaults to sibling of `oxdrive` or PATH lookup).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Mountpoint override (defaults to `mount_path` from config.toml).
+        #[arg(long)]
+        mount: Option<PathBuf>,
+        /// Run `systemctl --user daemon-reload && systemctl --user enable --now oxdrive.service`.
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Disable and remove `~/.config/systemd/user/oxdrive.service`.
+    Uninstall,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -183,6 +219,7 @@ async fn main() -> Result<()> {
             println!("db:        {}", paths.db_file().display());
             println!("blobs:     {}", paths.blobs_dir().display());
             println!("staging:   {}", paths.staging_dir().display());
+            println!("working:   {}", paths.working_dir().display());
             println!("socket:    {}", paths.ipc_socket().display());
         }
         Command::Status { account } => handle_status(&paths, &account).await?,
@@ -197,7 +234,9 @@ async fn main() -> Result<()> {
         Command::Pins => handle_pins(&paths).await?,
         Command::Evict => handle_evict(&paths).await?,
         Command::Watch { after_seq, json } => handle_watch(&paths, after_seq, json).await?,
-        Command::Sync { account } => handle_sync(&paths, &account).await?,
+        Command::Sync { wait, account } => handle_sync(&paths, wait, &account).await?,
+        Command::Conflicts { all, resolve } => handle_conflicts(&paths, all, resolve).await?,
+        Command::Daemon { command } => handle_daemon(command, &paths)?,
         Command::Open { path, print_url } => handle_open(&paths, &path, print_url)?,
         Command::Auth { command } => handle_auth(command, &paths).await?,
         Command::Probe { command } => handle_probe(command, &paths).await?,
@@ -242,6 +281,13 @@ async fn handle_status(paths: &AppPaths, account: &str) -> Result<()> {
         }
         println!("items:         {} (dirents={})", stats.items, stats.dirents);
         println!("pin_rules:     {}", stats.pin_rules);
+        println!(
+            "pending_up:    {} (dirty={}, ops={})",
+            stats.dirty_files + stats.pending_operations,
+            stats.dirty_files,
+            stats.pending_operations
+        );
+        println!("conflicts:     {}", stats.unresolved_conflicts);
         println!(
             "storage:       {} blob(s), cached={}B, pinned={}B",
             stats.blobs, stats.cached_bytes, stats.pinned_bytes
@@ -556,14 +602,16 @@ async fn handle_watch(paths: &AppPaths, after_seq: Option<i64>, json: bool) -> R
     }
 }
 
-async fn handle_sync(paths: &AppPaths, account: &str) -> Result<()> {
+async fn handle_sync(paths: &AppPaths, wait: bool, account: &str) -> Result<()> {
     #[cfg(unix)]
     if paths.ipc_socket().exists() {
-        match oxdrive_ipc::send_request(&paths.ipc_socket(), IpcRequest::SyncNow { wait: true })
-            .await
-        {
+        match oxdrive_ipc::send_request(&paths.ipc_socket(), IpcRequest::SyncNow { wait }).await {
             Ok(IpcResponse::Ack) => {
-                println!("Daemon sync complete.");
+                if wait {
+                    println!("Daemon sync & upload flush complete.");
+                } else {
+                    println!("Daemon sync triggered.");
+                }
                 return Ok(());
             }
             Ok(IpcResponse::Error { code, message }) => {
@@ -576,6 +624,22 @@ async fn handle_sync(paths: &AppPaths, account: &str) -> Result<()> {
     paths.ensure_dirs()?;
     let client: Arc<dyn DriveApi> = Arc::new(authenticated_drive_client(paths, account).await?);
     let db = Arc::new(Mutex::new(ReplicaDb::open(&paths.db_file())?));
+    if wait {
+        let uploader = UploadWorker::new(
+            Arc::clone(&client),
+            Arc::clone(&db),
+            paths.blobs_dir(),
+            paths.staging_dir(),
+            0,
+        )?;
+        let up = uploader.drain_until_idle(20).await?;
+        if up.snapshotted > 0 || up.uploaded > 0 || up.conflicts > 0 || up.failed > 0 {
+            println!(
+                "Uploads: snapshotted={} uploaded={} conflicts={} failed={}",
+                up.snapshotted, up.uploaded, up.conflicts, up.failed
+            );
+        }
+    }
     let sync = SyncEngine::new(client, db, account);
     let outcome = sync.sync_once().await?;
     println!(
@@ -585,6 +649,188 @@ async fn handle_sync(paths: &AppPaths, account: &str) -> Result<()> {
         outcome.new_page_token.as_deref().unwrap_or("-")
     );
     Ok(())
+}
+
+async fn handle_conflicts(
+    paths: &AppPaths,
+    include_resolved: bool,
+    resolve: Option<String>,
+) -> Result<()> {
+    if let Some(conflict_id) = resolve {
+        #[cfg(unix)]
+        if paths.ipc_socket().exists() {
+            match oxdrive_ipc::send_request(
+                &paths.ipc_socket(),
+                IpcRequest::ResolveConflict {
+                    conflict_id: conflict_id.clone(),
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ack) => {
+                    println!("Resolved conflict {conflict_id}");
+                    return Ok(());
+                }
+                Ok(IpcResponse::Error { code, message }) => {
+                    bail!("daemon error ({code}): {message}");
+                }
+                _ => {}
+            }
+        }
+        let mut db = ReplicaDb::open(&paths.db_file())?;
+        if db.resolve_conflict(&conflict_id)? {
+            println!("Resolved conflict {conflict_id}");
+            return Ok(());
+        }
+        bail!("conflict not found: {conflict_id}");
+    }
+
+    #[cfg(unix)]
+    if paths.ipc_socket().exists()
+        && let Ok(IpcResponse::Conflicts(conflicts)) = oxdrive_ipc::send_request(
+            &paths.ipc_socket(),
+            IpcRequest::ListConflicts { include_resolved },
+        )
+        .await
+    {
+        if conflicts.is_empty() {
+            println!("No conflicts.");
+        } else {
+            for c in conflicts {
+                println!(
+                    "{}  [{}]  {}  copy={}  reason={}",
+                    c.conflict_id,
+                    if c.resolved { "resolved" } else { "open" },
+                    c.path,
+                    c.conflict_copy_remote_id.as_deref().unwrap_or("-"),
+                    c.reason
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let db = ReplicaDb::open(&paths.db_file())?;
+    let conflicts = db.list_conflicts(include_resolved)?;
+    if conflicts.is_empty() {
+        println!("No conflicts.");
+    } else {
+        for c in conflicts {
+            println!(
+                "{}  [{}]  {}  copy={}  reason={}",
+                c.conflict_id,
+                if c.resolved { "resolved" } else { "open" },
+                c.path,
+                c.conflict_copy_remote_id.as_deref().unwrap_or("-"),
+                c.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+fn handle_daemon(command: DaemonCommand, paths: &AppPaths) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (command, paths);
+        bail!("`oxdrive daemon install` manages Linux systemd --user services");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
+        let unit_dir = home.join(".config/systemd/user");
+        let unit_path = unit_dir.join("oxdrive.service");
+
+        match command {
+            DaemonCommand::Install {
+                binary,
+                mount,
+                enable,
+            } => {
+                let cfg = Config::load_or_default(&paths.config_file())?;
+                let mount_path = mount.unwrap_or(cfg.mount_path);
+                let daemon_bin = match binary {
+                    Some(b) => b,
+                    None => {
+                        let sibling = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|d| d.join("oxdrive-daemon")));
+                        match sibling {
+                            Some(p) if p.exists() => p,
+                            _ => PathBuf::from("/usr/bin/oxdrive-daemon"),
+                        }
+                    }
+                };
+
+                std::fs::create_dir_all(&unit_dir)?;
+                let unit = render_systemd_user_unit(&daemon_bin, &mount_path);
+                std::fs::write(&unit_path, unit)?;
+                println!("Installed systemd user unit: {}", unit_path.display());
+
+                if enable {
+                    let reload = std::process::Command::new("systemctl")
+                        .args(["--user", "daemon-reload"])
+                        .status()?;
+                    if !reload.success() {
+                        bail!("systemctl --user daemon-reload failed");
+                    }
+                    let start = std::process::Command::new("systemctl")
+                        .args(["--user", "enable", "--now", "oxdrive.service"])
+                        .status()?;
+                    if !start.success() {
+                        bail!("systemctl --user enable --now oxdrive.service failed");
+                    }
+                    println!("Enabled and started oxdrive.service.");
+                } else {
+                    println!("Enable and start it with:");
+                    println!("  systemctl --user daemon-reload");
+                    println!("  systemctl --user enable --now oxdrive.service");
+                }
+            }
+            DaemonCommand::Uninstall => {
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "disable", "--now", "oxdrive.service"])
+                    .status();
+                if unit_path.exists() {
+                    std::fs::remove_file(&unit_path)?;
+                    println!("Removed {}", unit_path.display());
+                } else {
+                    println!("Unit not installed: {}", unit_path.display());
+                }
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "daemon-reload"])
+                    .status();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn render_systemd_user_unit(daemon_bin: &std::path::Path, mount_path: &std::path::Path) -> String {
+    let bin = daemon_bin.display();
+    let mnt = mount_path.display();
+    format!(
+        r#"[Unit]
+Description=oxdrive hybrid Google Drive daemon
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/fusermount3 -u -z "{mnt}"
+ExecStart="{bin}" --mount "{mnt}"
+ExecStopPost=-/usr/bin/fusermount3 -u -z "{mnt}"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"#
+    )
 }
 
 fn handle_open(paths: &AppPaths, path: &str, print_url: bool) -> Result<()> {
@@ -753,6 +999,9 @@ fn handle_db(command: DbCommand, paths: &AppPaths) -> Result<()> {
             println!("cached_bytes:   {}", stats.cached_bytes);
             println!("pinned_bytes:   {}", stats.pinned_bytes);
             println!("pin_rules:      {}", stats.pin_rules);
+            println!("dirty_files:    {}", stats.dirty_files);
+            println!("pending_ops:    {}", stats.pending_operations);
+            println!("conflicts:      {}", stats.unresolved_conflicts);
             println!("change_seq:     {}", stats.latest_change_seq);
         }
     }
@@ -782,4 +1031,28 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn systemd_unit_cleans_stale_fuse_mount_on_start_and_stop() {
+        let unit = render_systemd_user_unit(
+            Path::new("/usr/local/bin/oxdrive-daemon"),
+            Path::new("/home/oscar/GoogleDrive"),
+        );
+        assert!(
+            unit.contains("ExecStartPre=-/usr/bin/fusermount3 -u -z \"/home/oscar/GoogleDrive\"")
+        );
+        assert!(unit.contains(
+            "ExecStart=\"/usr/local/bin/oxdrive-daemon\" --mount \"/home/oscar/GoogleDrive\""
+        ));
+        assert!(
+            unit.contains("ExecStopPost=-/usr/bin/fusermount3 -u -z \"/home/oscar/GoogleDrive\"")
+        );
+        assert!(unit.contains("Restart=on-failure"));
+    }
 }

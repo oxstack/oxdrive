@@ -56,6 +56,10 @@ impl AppPaths {
         self.data_dir.join("staging")
     }
 
+    pub fn working_dir(&self) -> PathBuf {
+        self.data_dir.join("working")
+    }
+
     pub fn ipc_socket(&self) -> PathBuf {
         self.runtime_dir.join("oxdrive.sock")
     }
@@ -68,6 +72,7 @@ impl AppPaths {
             &self.runtime_dir,
             &self.blobs_dir(),
             &self.staging_dir(),
+            &self.working_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
         }

@@ -57,6 +57,24 @@ pub enum IpcRequest {
     SyncNow {
         wait: bool,
     },
+    ListConflicts {
+        #[serde(default)]
+        include_resolved: bool,
+    },
+    ResolveConflict {
+        conflict_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictInfo {
+    pub conflict_id: String,
+    pub local_id: i64,
+    pub path: String,
+    pub conflict_copy_remote_id: Option<String>,
+    pub reason: String,
+    pub resolved: bool,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +95,7 @@ pub enum IpcResponse {
     Pong { protocol_version: u32 },
     Status(DaemonStatus),
     Pins(Vec<PinRuleInfo>),
+    Conflicts(Vec<ConflictInfo>),
     Evicted { blobs_removed: usize },
     Ack,
     Error { code: String, message: String },
@@ -333,6 +352,12 @@ mod tests {
         let p_line = encode_ndjson(&progress).unwrap();
         let p_dec: ServerFrame = decode_ndjson(&p_line).unwrap();
         assert_eq!(p_dec, progress);
+
+        let conflicts_req = ClientFrame::Request(IpcRequest::ListConflicts {
+            include_resolved: false,
+        });
+        let c_dec: ClientFrame = decode_ndjson(&encode_ndjson(&conflicts_req).unwrap()).unwrap();
+        assert_eq!(c_dec, conflicts_req);
     }
 
     #[cfg(unix)]

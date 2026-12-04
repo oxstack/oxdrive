@@ -1191,6 +1191,10 @@ mod linux {
     }
 
     impl MountedWritableFs {
+        pub fn notifier(&self) -> Notifier {
+            self.session.notifier()
+        }
+
         pub fn invalidate_inode(&self, item_id: LocalItemId) {
             if let Err(e) = self.notifier.inval_inode(item_id.as_u64(), 0, 0) {
                 debug!(item_id = item_id.0, error = %e, "inval_inode returned non-fatal error");
