@@ -143,56 +143,50 @@ impl TokenStore for FileTokenStore {
     }
 }
 
-/// Default token store: uses OS keyring unless `OXDRIVE_TOKEN_STORE=file` is set,
-/// falling back to a 0600 file if no keyring daemon is available.
+/// Default token store: uses OS keyring strictly unless `OXDRIVE_TOKEN_STORE=file` is
+/// explicitly opted in for headless environments without a secret-service daemon.
 pub struct HybridTokenStore {
     fallback: FileTokenStore,
-    force_file: bool,
+    explicit_file: bool,
 }
 
 impl HybridTokenStore {
     pub fn new(fallback_dir: PathBuf) -> Self {
-        let force_file = std::env::var("OXDRIVE_TOKEN_STORE")
+        let explicit_file = std::env::var("OXDRIVE_TOKEN_STORE")
             .map(|v| v.eq_ignore_ascii_case("file"))
             .unwrap_or(false);
         Self {
             fallback: FileTokenStore::new(fallback_dir),
-            force_file,
+            explicit_file,
         }
     }
 }
 
 impl TokenStore for HybridTokenStore {
     fn load(&self, account: &str) -> Result<Option<TokenSet>> {
-        if self.force_file {
+        if self.explicit_file {
             return self.fallback.load(account);
         }
-        match KeyringTokenStore.load(account) {
-            Ok(Some(tokens)) => Ok(Some(tokens)),
-            Ok(None) => self.fallback.load(account),
-            Err(e) => {
-                warn!("keyring unavailable ({e}); falling back to 0600 token file");
-                self.fallback.load(account)
-            }
-        }
+        KeyringTokenStore.load(account)
     }
 
     fn save(&self, account: &str, tokens: &TokenSet) -> Result<()> {
-        if self.force_file {
+        if self.explicit_file {
+            warn!("OXDRIVE_TOKEN_STORE=file is set; storing OAuth tokens in 0600 file");
             return self.fallback.save(account, tokens);
         }
-        match KeyringTokenStore.save(account, tokens) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                warn!("keyring unavailable ({e}); storing token in 0600 file");
-                self.fallback.save(account, tokens)
-            }
-        }
+        KeyringTokenStore.save(account, tokens).map_err(|e| {
+            CoreError::Auth(format!(
+                "{e}. Set OXDRIVE_TOKEN_STORE=file explicitly if running headless without a keyring daemon."
+            ))
+        })
     }
 
     fn delete(&self, account: &str) -> Result<()> {
-        let _ = KeyringTokenStore.delete(account);
-        self.fallback.delete(account)
+        if self.explicit_file {
+            return self.fallback.delete(account);
+        }
+        KeyringTokenStore.delete(account)
     }
 }
 

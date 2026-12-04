@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::db::{ReplicaDb, ReplicaStats};
 use crate::drive::{
-    CreateFileMetadata, DriveApi, ListFilesParams, UpdateFileMetadata, UploadOutcome,
+    CreateFileMetadata, DriveApi, ListFilesParams, UpdateFileMetadata, UploadOutcome, UploadPayload,
 };
 use crate::error::Result;
 
@@ -129,7 +129,7 @@ pub async fn run_concurrency_probe(client: &dyn DriveApi) -> Result<ConcurrencyP
                 parents: Vec::new(),
             },
             "text/plain",
-            b"v1-initial-body\n".to_vec(),
+            UploadPayload::Bytes(b"v1-initial-body\n".to_vec()),
         )
         .await?;
 
@@ -144,7 +144,7 @@ pub async fn run_concurrency_probe(client: &dyn DriveApi) -> Result<ConcurrencyP
             &file_id,
             &UpdateFileMetadata::default(),
             "text/plain",
-            b"v2-from-client-a\n".len(),
+            b"v2-from-client-a\n".len() as u64,
             initial_etag.as_deref(),
         )
         .await?;
@@ -167,7 +167,7 @@ pub async fn run_concurrency_probe(client: &dyn DriveApi) -> Result<ConcurrencyP
                     &file_id,
                     &UpdateFileMetadata::default(),
                     "text/plain",
-                    b"v2-from-client-b\n".len(),
+                    b"v2-from-client-b\n".len() as u64,
                     None,
                 )
                 .await?
@@ -175,7 +175,7 @@ pub async fn run_concurrency_probe(client: &dyn DriveApi) -> Result<ConcurrencyP
                     .commit_resumable_upload(
                         &session_b_uri,
                         "text/plain",
-                        b"v2-from-client-b\n".to_vec(),
+                        UploadPayload::Bytes(b"v2-from-client-b\n".to_vec()),
                         None,
                     )
                     .await?
@@ -190,7 +190,7 @@ pub async fn run_concurrency_probe(client: &dyn DriveApi) -> Result<ConcurrencyP
                 .commit_resumable_upload(
                     &session_a_uri,
                     "text/plain",
-                    b"v2-from-client-a\n".to_vec(),
+                    UploadPayload::Bytes(b"v2-from-client-a\n".to_vec()),
                     initial_etag.as_deref(),
                 )
                 .await?

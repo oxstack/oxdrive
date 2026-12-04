@@ -318,3 +318,74 @@ async fn oauth_invalid_grant_on_refresh_explains_testing_status_expiry() {
     assert!(msg.contains("7 days"));
     assert!(msg.contains("In production"));
 }
+
+#[tokio::test]
+async fn drive_client_retries_429_and_503_and_streams_upload_from_file() {
+    let server = MockServer::start().await;
+
+    // First two attempts return 429 (with Retry-After: 0) and 503; third succeeds!
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/changes/startPageToken"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/changes/startPageToken"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporary outage"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/changes/startPageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "startPageToken": "tok-after-retry"
+        })))
+        .mount(&server)
+        .await;
+
+    let upload_uri = format!("{}/upload/session/stream-1", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(200).insert_header("Location", upload_uri.as_str()))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/upload/session/stream-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "streamed-file-1",
+            "name": "streamed.bin",
+            "mimeType": "application/octet-stream",
+            "version": "1",
+            "headRevisionId": "rev-1"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = DriveClient::with_bases(
+        "test-token",
+        format!("{}/drive/v3", server.uri()),
+        format!("{}/upload/drive/v3", server.uri()),
+    );
+    let token = client.get_start_page_token(None).await.unwrap();
+    assert_eq!(token, "tok-after-retry");
+
+    // Stream upload directly from a file on disk (no Vec<u8> buffering!).
+    let tmp = tempfile::tempdir().unwrap();
+    let file_path = tmp.path().join("payload.bin");
+    std::fs::write(&file_path, b"streamed from disk!").unwrap();
+    let created = client
+        .create_file_resumable(
+            &oxdrive_core::drive::CreateFileMetadata {
+                id: None,
+                name: "streamed.bin".into(),
+                mime_type: Some("application/octet-stream".into()),
+                parents: Vec::new(),
+            },
+            "application/octet-stream",
+            oxdrive_core::drive::UploadPayload::File(file_path),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.file.id, "streamed-file-1");
+}

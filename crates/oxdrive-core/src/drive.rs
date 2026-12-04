@@ -1,9 +1,15 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, LOCATION};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, LOCATION, RANGE, RETRY_AFTER,
+};
+use reqwest::{Body, Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use url::Url;
 
 use crate::error::{CoreError, Result};
@@ -14,9 +20,50 @@ pub const GOOGLE_DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/dr
 
 const FILE_FIELDS: &str = "id,name,mimeType,parents,driveId,size,md5Checksum,sha256Checksum,version,headRevisionId,webViewLink,trashed,modifiedTime,capabilities(canDownload,canEdit,canRename,canTrash,canAddChildren),shortcutDetails(targetId,targetMimeType,targetResourceKey)";
 
+const MAX_HTTP_RETRIES: usize = 4;
+
+/// Payload source for resumable uploads: stream directly from a local file on disk to avoid
+/// buffering multi-GB files in RAM, or pass small in-memory bytes for probes/tests.
+#[derive(Debug, Clone)]
+pub enum UploadPayload {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+impl UploadPayload {
+    pub fn len_bytes(&self) -> Result<u64> {
+        match self {
+            Self::Bytes(b) => Ok(b.len() as u64),
+            Self::File(path) => Ok(std::fs::metadata(path)?.len()),
+        }
+    }
+
+    pub async fn into_body(self) -> Result<(Body, u64)> {
+        match self {
+            Self::Bytes(b) => {
+                let len = b.len() as u64;
+                Ok((Body::from(b), len))
+            }
+            Self::File(path) => {
+                let file = tokio::fs::File::open(&path).await?;
+                let len = file.metadata().await?.len();
+                Ok((Body::from(file), len))
+            }
+        }
+    }
+
+    pub fn read_all_bytes(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Bytes(b) => Ok(b.clone()),
+            Self::File(path) => Ok(std::fs::read(path)?),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DriveClient {
     http: Client,
+    stream_http: Client,
     access_token: String,
     api_base: String,
     upload_base: String,
@@ -289,6 +336,7 @@ pub trait DriveApi: Send + Sync {
     async fn list_files(&self, params: &ListFilesParams) -> Result<FileListResponse>;
     async fn get_file(&self, file_id: &str) -> Result<FileWithEtag>;
     async fn download_file(&self, file_id: &str) -> Result<Bytes>;
+    async fn download_range(&self, file_id: &str, start: u64, end_inclusive: u64) -> Result<Bytes>;
     async fn download_stream(
         &self,
         file_id: &str,
@@ -306,21 +354,21 @@ pub trait DriveApi: Send + Sync {
         &self,
         metadata: &CreateFileMetadata,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
     ) -> Result<FileWithEtag>;
     async fn initiate_update_resumable(
         &self,
         file_id: &str,
         metadata: &UpdateFileMetadata,
         content_type: &str,
-        content_len: usize,
+        content_len: u64,
         if_match: Option<&str>,
     ) -> Result<Result<String>>;
     async fn commit_resumable_upload(
         &self,
         session_uri: &str,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
         if_match: Option<&str>,
     ) -> Result<UploadOutcome>;
     async fn trash_file(&self, file_id: &str) -> Result<FileWithEtag>;
@@ -341,8 +389,18 @@ impl DriveClient {
         api_base: impl Into<String>,
         upload_base: impl Into<String>,
     ) -> Self {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        let stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            http: Client::new(),
+            http,
+            stream_http,
             access_token: access_token.into(),
             api_base: api_base.into().trim_end_matches('/').to_string(),
             upload_base: upload_base.into().trim_end_matches('/').to_string(),
@@ -353,6 +411,44 @@ impl DriveClient {
         format!("Bearer {}", self.access_token)
     }
 
+    /// Sends a repeatable request with exponential backoff + `Retry-After` on 429 / 5xx / transient errors.
+    async fn send_with_retry<F>(&self, mut build: F) -> Result<Response>
+    where
+        F: FnMut() -> RequestBuilder,
+    {
+        let mut backoff_ms = 200u64;
+        for attempt in 1..=MAX_HTTP_RETRIES {
+            match build().send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                        && attempt < MAX_HTTP_RETRIES
+                    {
+                        let wait = parse_retry_after(&resp)
+                            .unwrap_or_else(|| Duration::from_millis(backoff_ms));
+                        warn!(
+                            status = status.as_u16(),
+                            attempt,
+                            wait_ms = wait.as_millis(),
+                            "transient Drive HTTP status; retrying"
+                        );
+                        tokio::time::sleep(wait).await;
+                        backoff_ms = (backoff_ms * 2).min(4_000);
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) if (e.is_timeout() || e.is_connect()) && attempt < MAX_HTTP_RETRIES => {
+                    warn!(attempt, error = %e, "transient Drive transport error; retrying");
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(4_000);
+                }
+                Err(e) => return Err(CoreError::Http(e)),
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
     pub async fn about(&self) -> Result<AboutResponse> {
         let mut url = Url::parse(&format!("{}/about", self.api_base))?;
         url.query_pairs_mut().append_pair(
@@ -360,10 +456,11 @@ impl DriveClient {
             "user(displayName,emailAddress,permissionId),storageQuota",
         );
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         parse_json_response(resp).await
     }
@@ -396,10 +493,11 @@ impl DriveClient {
         }
 
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         parse_json_response(resp).await
     }
@@ -411,10 +509,11 @@ impl DriveClient {
             .append_pair("fields", FILE_FIELDS);
 
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         parse_file_with_etag(resp).await
     }
@@ -426,13 +525,47 @@ impl DriveClient {
             .append_pair("supportsAllDrives", "true");
 
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.stream_http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         let status = resp.status();
         if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::DriveApi {
+                status: status.as_u16(),
+                message: body,
+            });
+        }
+        Ok(resp.bytes().await?)
+    }
+
+    /// Fetches a specific inclusive byte range (`Range: bytes=start-end_inclusive`) for
+    /// sniff-budget header reads and seek-to-end trailers without hydrating the whole file.
+    pub async fn download_range(
+        &self,
+        file_id: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Bytes> {
+        let mut url = Url::parse(&format!("{}/files/{file_id}", self.api_base))?;
+        url.query_pairs_mut()
+            .append_pair("alt", "media")
+            .append_pair("supportsAllDrives", "true");
+        let range_hdr = format!("bytes={start}-{end_inclusive}");
+
+        let resp = self
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+                    .header(RANGE, &range_hdr)
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
             let body = resp.text().await.unwrap_or_default();
             return Err(CoreError::DriveApi {
                 status: status.as_u16(),
@@ -452,10 +585,11 @@ impl DriveClient {
             .append_pair("supportsAllDrives", "true");
 
         let mut resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.stream_http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         let status = resp.status();
         if !status.is_success() {
@@ -472,6 +606,7 @@ impl DriveClient {
                 match resp.chunk().await {
                     Ok(Some(chunk)) => {
                         if tx.send(Ok(chunk)).await.is_err() {
+                            // Downstream cancelled (e.g. last unpinned reader closed).
                             break;
                         }
                     }
@@ -494,10 +629,11 @@ impl DriveClient {
         );
 
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         parse_json_response(resp).await
     }
@@ -509,10 +645,11 @@ impl DriveClient {
             .append_pair("space", "drive");
 
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         parse_json_response(resp).await
     }
@@ -527,10 +664,11 @@ impl DriveClient {
             }
         }
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         parse_json_response(resp).await
     }
@@ -545,10 +683,11 @@ impl DriveClient {
             }
         }
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         let parsed: StartPageTokenResponse = parse_json_response(resp).await?;
         Ok(parsed.start_page_token)
@@ -577,20 +716,20 @@ impl DriveClient {
             }
         }
         let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .get(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         parse_json_response(resp).await
     }
 
-    /// Initiates a resumable create session and returns the upload session URI.
     pub async fn initiate_create_resumable(
         &self,
         metadata: &CreateFileMetadata,
         content_type: &str,
-        content_len: usize,
+        content_len: u64,
     ) -> Result<String> {
         let mut url = Url::parse(&format!("{}/files", self.upload_base))?;
         url.query_pairs_mut()
@@ -599,24 +738,24 @@ impl DriveClient {
             .append_pair("fields", FILE_FIELDS);
 
         let resp = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.bearer())
-            .header("X-Upload-Content-Type", content_type)
-            .header("X-Upload-Content-Length", content_len.to_string())
-            .json(metadata)
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .post(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+                    .header("X-Upload-Content-Type", content_type)
+                    .header("X-Upload-Content-Length", content_len.to_string())
+                    .json(metadata)
+            })
             .await?;
         extract_session_uri(resp).await
     }
 
-    /// Initiates a resumable update session on an existing file, optionally sending `If-Match`.
     pub async fn initiate_update_resumable(
         &self,
         file_id: &str,
         metadata: &UpdateFileMetadata,
         content_type: &str,
-        content_len: usize,
+        content_len: u64,
         if_match: Option<&str>,
     ) -> Result<Result<String>> {
         let mut url = Url::parse(&format!("{}/files/{file_id}", self.upload_base))?;
@@ -625,18 +764,21 @@ impl DriveClient {
             .append_pair("supportsAllDrives", "true")
             .append_pair("fields", FILE_FIELDS);
 
-        let mut req = self
-            .http
-            .patch(url)
-            .header(AUTHORIZATION, self.bearer())
-            .header("X-Upload-Content-Type", content_type)
-            .header("X-Upload-Content-Length", content_len.to_string())
-            .json(metadata);
-        if let Some(etag) = if_match {
-            req = req.header(IF_MATCH, etag);
-        }
-
-        let resp = req.send().await?;
+        let resp = self
+            .send_with_retry(|| {
+                let mut req = self
+                    .http
+                    .patch(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+                    .header("X-Upload-Content-Type", content_type)
+                    .header("X-Upload-Content-Length", content_len.to_string())
+                    .json(metadata);
+                if let Some(etag) = if_match {
+                    req = req.header(IF_MATCH, etag);
+                }
+                req
+            })
+            .await?;
         if resp.status() == StatusCode::PRECONDITION_FAILED {
             let body = resp.text().await.unwrap_or_default();
             return Ok(Err(CoreError::Conflict {
@@ -647,21 +789,22 @@ impl DriveClient {
         Ok(Ok(extract_session_uri(resp).await?))
     }
 
-    /// Commits bytes to an active resumable upload session URI.
+    /// Commits a streaming file or byte payload to an active resumable upload session URI.
     pub async fn commit_resumable_upload(
         &self,
         session_uri: &str,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
         if_match: Option<&str>,
     ) -> Result<UploadOutcome> {
+        let (body, len) = payload.into_body().await?;
         let mut req = self
-            .http
+            .stream_http
             .put(session_uri)
             .header(AUTHORIZATION, self.bearer())
             .header(CONTENT_TYPE, content_type)
-            .header(CONTENT_LENGTH, payload.len().to_string())
-            .body(payload);
+            .header(CONTENT_LENGTH, len.to_string())
+            .body(body);
         if let Some(etag) = if_match {
             req = req.header(IF_MATCH, etag);
         }
@@ -676,15 +819,15 @@ impl DriveClient {
         Ok(UploadOutcome::Committed(Box::new(committed)))
     }
 
-    /// Convenience helper: create a file in Drive using the 2-step resumable upload protocol.
     pub async fn create_file_resumable(
         &self,
         metadata: &CreateFileMetadata,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
     ) -> Result<FileWithEtag> {
+        let len = payload.len_bytes()?;
         let session = self
-            .initiate_create_resumable(metadata, content_type, payload.len())
+            .initiate_create_resumable(metadata, content_type, len)
             .await?;
         match self
             .commit_resumable_upload(&session, content_type, payload, None)
@@ -703,15 +846,17 @@ impl DriveClient {
         url.query_pairs_mut()
             .append_pair("supportsAllDrives", "true")
             .append_pair("fields", FILE_FIELDS);
+        let body = UpdateFileMetadata {
+            trashed: Some(true),
+            ..Default::default()
+        };
         let resp = self
-            .http
-            .patch(url)
-            .header(AUTHORIZATION, self.bearer())
-            .json(&UpdateFileMetadata {
-                trashed: Some(true),
-                ..Default::default()
+            .send_with_retry(|| {
+                self.http
+                    .patch(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+                    .json(&body)
             })
-            .send()
             .await?;
         parse_file_with_etag(resp).await
     }
@@ -722,10 +867,11 @@ impl DriveClient {
         url.query_pairs_mut()
             .append_pair("supportsAllDrives", "true");
         let resp = self
-            .http
-            .delete(url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
+            .send_with_retry(|| {
+                self.http
+                    .delete(url.clone())
+                    .header(AUTHORIZATION, self.bearer())
+            })
             .await?;
         let status = resp.status();
         if !status.is_success() {
@@ -755,6 +901,10 @@ impl DriveApi for DriveClient {
 
     async fn download_file(&self, file_id: &str) -> Result<Bytes> {
         self.download_file(file_id).await
+    }
+
+    async fn download_range(&self, file_id: &str, start: u64, end_inclusive: u64) -> Result<Bytes> {
+        self.download_range(file_id, start, end_inclusive).await
     }
 
     async fn download_stream(
@@ -792,7 +942,7 @@ impl DriveApi for DriveClient {
         &self,
         metadata: &CreateFileMetadata,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
     ) -> Result<FileWithEtag> {
         self.create_file_resumable(metadata, content_type, payload)
             .await
@@ -803,7 +953,7 @@ impl DriveApi for DriveClient {
         file_id: &str,
         metadata: &UpdateFileMetadata,
         content_type: &str,
-        content_len: usize,
+        content_len: u64,
         if_match: Option<&str>,
     ) -> Result<Result<String>> {
         self.initiate_update_resumable(file_id, metadata, content_type, content_len, if_match)
@@ -814,7 +964,7 @@ impl DriveApi for DriveClient {
         &self,
         session_uri: &str,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
         if_match: Option<&str>,
     ) -> Result<UploadOutcome> {
         self.commit_resumable_upload(session_uri, content_type, payload, if_match)
@@ -828,6 +978,13 @@ impl DriveApi for DriveClient {
     async fn delete_file_permanent(&self, file_id: &str) -> Result<()> {
         self.delete_file_permanent(file_id).await
     }
+}
+
+fn parse_retry_after(resp: &Response) -> Option<Duration> {
+    let val = resp.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
+    val.parse::<u64>()
+        .ok()
+        .map(|secs| Duration::from_secs(secs.min(30)))
 }
 
 async fn extract_session_uri(resp: Response) -> Result<String> {

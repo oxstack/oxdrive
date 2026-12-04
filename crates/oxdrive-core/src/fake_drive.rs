@@ -10,7 +10,7 @@ use crate::drive::{
     AboutResponse, AboutUser, ChangeItem, ChangeListResponse, CreateFileMetadata, DriveApi,
     DriveCapabilitiesDto, DriveFile, DriveListResponse, DriveRevision, FileListResponse,
     FileWithEtag, GeneratedIdsResponse, ListFilesParams, RevisionListResponse, SharedDrive,
-    StorageQuota, UpdateFileMetadata, UploadOutcome,
+    StorageQuota, UpdateFileMetadata, UploadOutcome, UploadPayload,
 };
 use crate::error::{CoreError, Result};
 
@@ -32,6 +32,12 @@ pub struct FaultConfig {
     pub fail_next_list_files: usize,
     /// Fail a specific 1-based `list_files` call (e.g. fail page 2 after page 1 succeeds).
     pub fail_list_after_pages: Option<usize>,
+    /// Return HTTP 410 (expired page token) on the next `list_changes` call.
+    pub expire_next_page_token: bool,
+    /// Optional delay between streaming chunks (to test concurrent FUSE non-blocking reads!).
+    pub stream_chunk_delay_ms: u64,
+    /// Permanently fail downloads for specific file IDs (to test hydrator per-item backoff).
+    pub failing_file_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +47,7 @@ struct StoredEntry {
     body: Bytes,
     revisions: Vec<(DriveRevision, Bytes)>,
     shared_with_me: bool,
+    owned_by_me: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +66,8 @@ struct FakeDriveState {
     changes: Vec<ChangeItem>,
     sessions: HashMap<String, PendingSession>,
     faults: FaultConfig,
+    range_requests: u64,
+    stream_downloads: u64,
 }
 
 /// Deterministic, in-memory Google Drive v3 simulator implementing `DriveApi`.
@@ -103,6 +112,7 @@ impl FakeDrive {
                 body: Bytes::new(),
                 revisions: Vec::new(),
                 shared_with_me: false,
+                owned_by_me: true,
             },
         );
         Self {
@@ -116,8 +126,18 @@ impl FakeDrive {
                 changes: Vec::new(),
                 sessions: HashMap::new(),
                 faults: FaultConfig::default(),
+                range_requests: 0,
+                stream_downloads: 0,
             }),
         }
+    }
+
+    pub fn range_request_count(&self) -> u64 {
+        self.state.lock().unwrap().range_requests
+    }
+
+    pub fn stream_download_count(&self) -> u64 {
+        self.state.lock().unwrap().stream_downloads
     }
 
     pub fn root_id(&self) -> &'static str {
@@ -137,7 +157,7 @@ impl FakeDrive {
         });
     }
 
-    /// Directly seeds or mutates a file on the simulated Drive (simulating another remote client).
+    /// Directly seeds a file owned by `me` (or sharedWithMe) on the simulated Drive.
     pub fn seed_file(
         &self,
         id: Option<String>,
@@ -146,6 +166,29 @@ impl FakeDrive {
         parents: Vec<String>,
         body: impl Into<Bytes>,
         shared_with_me: bool,
+    ) -> DriveFile {
+        self.seed_file_with_owner(
+            id,
+            name,
+            mime_type,
+            parents,
+            body,
+            shared_with_me,
+            !shared_with_me,
+        )
+    }
+
+    /// Seeds a file with explicit ownership (e.g. a collaborator-owned file inside one of your folders!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_file_with_owner(
+        &self,
+        id: Option<String>,
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        parents: Vec<String>,
+        body: impl Into<Bytes>,
+        shared_with_me: bool,
+        owned_by_me: bool,
     ) -> DriveFile {
         let mut s = self.state.lock().unwrap();
         let file_id = id.unwrap_or_else(|| {
@@ -200,6 +243,7 @@ impl FakeDrive {
                 body: body.clone(),
                 revisions: vec![(rev, body)],
                 shared_with_me,
+                owned_by_me,
             },
         );
         s.changes.push(ChangeItem {
@@ -262,6 +306,37 @@ impl FakeDrive {
         });
         Ok(updated)
     }
+
+    /// Simulates moving a file remotely to a new parent (including an unknown/inaccessible parent!).
+    pub fn remote_move(
+        &self,
+        file_id: &str,
+        new_parents: Vec<String>,
+        new_name: Option<String>,
+    ) -> Result<DriveFile> {
+        let mut s = self.state.lock().unwrap();
+        let entry = s
+            .files
+            .get_mut(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        entry.file.parents = new_parents;
+        if let Some(n) = new_name {
+            entry.file.name = n;
+        }
+        let next_ver = entry.file.parsed_version().unwrap_or(1) + 1;
+        entry.file.version = Some(next_ver.to_string());
+        entry.file.modified_time = Some(Utc::now());
+        let updated = entry.file.clone();
+        s.changes.push(ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id.into()),
+            drive_id: updated.drive_id.clone(),
+            removed: false,
+            file: Some(updated.clone()),
+            drive: None,
+        });
+        Ok(updated)
+    }
 }
 
 #[async_trait]
@@ -307,6 +382,10 @@ impl DriveApi for FakeDrive {
             .query
             .as_deref()
             .is_some_and(|q| q.contains("sharedWithMe"));
+        let want_only_owned = params
+            .query
+            .as_deref()
+            .is_some_and(|q| q.contains("'me' in owners"));
         let all_files: Vec<DriveFile> = s
             .files
             .values()
@@ -315,6 +394,8 @@ impl DriveApi for FakeDrive {
             .filter(|e| {
                 if want_shared {
                     e.shared_with_me
+                } else if want_only_owned {
+                    e.owned_by_me && !e.shared_with_me
                 } else {
                     !e.shared_with_me
                 }
@@ -369,6 +450,12 @@ impl DriveApi for FakeDrive {
 
     async fn download_file(&self, file_id: &str) -> Result<Bytes> {
         let mut s = self.state.lock().unwrap();
+        if s.faults.failing_file_ids.iter().any(|id| id == file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: "injected per-file permanent download failure".into(),
+            });
+        }
         if s.faults.fail_next_downloads > 0 {
             s.faults.fail_next_downloads -= 1;
             return Err(CoreError::DriveApi {
@@ -383,12 +470,46 @@ impl DriveApi for FakeDrive {
         Ok(entry.body.clone())
     }
 
+    async fn download_range(&self, file_id: &str, start: u64, end_inclusive: u64) -> Result<Bytes> {
+        let mut s = self.state.lock().unwrap();
+        if s.faults.failing_file_ids.iter().any(|id| id == file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: "injected per-file permanent download failure".into(),
+            });
+        }
+        if s.faults.fail_next_downloads > 0 {
+            s.faults.fail_next_downloads -= 1;
+            return Err(CoreError::DriveApi {
+                status: 503,
+                message: "injected range download fault".into(),
+            });
+        }
+        s.range_requests += 1;
+        let entry = s
+            .files
+            .get(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        let start_idx = (start as usize).min(entry.body.len());
+        let end_excl = (end_inclusive.saturating_add(1) as usize).min(entry.body.len());
+        if start_idx >= end_excl {
+            return Ok(Bytes::new());
+        }
+        Ok(entry.body.slice(start_idx..end_excl))
+    }
+
     async fn download_stream(
         &self,
         file_id: &str,
     ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>> {
-        let (body, chunk_size, fail_mid) = {
+        let (body, chunk_size, fail_mid, delay_ms) = {
             let mut s = self.state.lock().unwrap();
+            if s.faults.failing_file_ids.iter().any(|id| id == file_id) {
+                return Err(CoreError::DriveApi {
+                    status: 403,
+                    message: "injected per-file permanent download failure".into(),
+                });
+            }
             if s.faults.fail_next_downloads > 0 {
                 s.faults.fail_next_downloads -= 1;
                 return Err(CoreError::DriveApi {
@@ -396,6 +517,7 @@ impl DriveApi for FakeDrive {
                     message: "injected download fault".into(),
                 });
             }
+            s.stream_downloads += 1;
             let entry = s
                 .files
                 .get(file_id)
@@ -405,14 +527,21 @@ impl DriveApi for FakeDrive {
             } else {
                 s.faults.stream_chunk_size
             };
-            let fail_mid = s.faults.fail_mid_stream;
-            (entry.body.clone(), chunk_size, fail_mid)
+            (
+                entry.body.clone(),
+                chunk_size,
+                s.faults.fail_mid_stream,
+                s.faults.stream_chunk_delay_ms,
+            )
         };
 
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {
             let mut offset = 0usize;
             while offset < body.len() {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
                 let end = (offset + chunk_size).min(body.len());
                 let chunk = body.slice(offset..end);
                 if tx.send(Ok(chunk)).await.is_err() {
@@ -478,6 +607,13 @@ impl DriveApi for FakeDrive {
         _drive_id: Option<&str>,
     ) -> Result<ChangeListResponse> {
         let mut s = self.state.lock().unwrap();
+        if s.faults.expire_next_page_token {
+            s.faults.expire_next_page_token = false;
+            return Err(CoreError::DriveApi {
+                status: 410,
+                message: "Invalid or expired pageToken".into(),
+            });
+        }
         if s.faults.fail_next_changes > 0 {
             s.faults.fail_next_changes -= 1;
             return Err(CoreError::DriveApi {
@@ -503,8 +639,9 @@ impl DriveApi for FakeDrive {
         &self,
         metadata: &CreateFileMetadata,
         content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
     ) -> Result<FileWithEtag> {
+        let bytes = payload.read_all_bytes()?;
         let mime = metadata
             .mime_type
             .clone()
@@ -514,7 +651,7 @@ impl DriveApi for FakeDrive {
             metadata.name.clone(),
             mime,
             metadata.parents.clone(),
-            Bytes::from(payload),
+            Bytes::from(bytes),
             false,
         );
         self.get_file(&file.id).await
@@ -525,7 +662,7 @@ impl DriveApi for FakeDrive {
         file_id: &str,
         metadata: &UpdateFileMetadata,
         _content_type: &str,
-        _content_len: usize,
+        _content_len: u64,
         _if_match: Option<&str>,
     ) -> Result<Result<String>> {
         let mut s = self.state.lock().unwrap();
@@ -549,9 +686,10 @@ impl DriveApi for FakeDrive {
         &self,
         session_uri: &str,
         _content_type: &str,
-        payload: Vec<u8>,
+        payload: UploadPayload,
         if_match: Option<&str>,
     ) -> Result<UploadOutcome> {
+        let payload_bytes = payload.read_all_bytes()?;
         let mut s = self.state.lock().unwrap();
         let session = s
             .sessions
@@ -580,7 +718,7 @@ impl DriveApi for FakeDrive {
             .get_mut(&session.file_id)
             .ok_or_else(|| CoreError::NotFound(session.file_id.clone()))?;
 
-        let body = Bytes::from(payload);
+        let body = Bytes::from(payload_bytes);
         let sha256 = hex::encode(Sha256::digest(&body));
         let next_ver = entry.file.parsed_version().unwrap_or(1) + 1;
         let now = Utc::now();
