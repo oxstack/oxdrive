@@ -173,6 +173,46 @@ CREATE TABLE IF NOT EXISTS conflicts (
 );
 "#;
 
+/// Phase 4 migration: shared namespace (`scopes`, `scope_items`, `view_entries`, `shortcut_targets`).
+const MIGRATION_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS scopes (
+    scope_key TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    scope_kind TEXT NOT NULL,
+    drive_id TEXT,
+    name TEXT NOT NULL,
+    root_local_id INTEGER NOT NULL REFERENCES items(local_id) ON DELETE CASCADE,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scope_items (
+    scope_key TEXT NOT NULL REFERENCES scopes(scope_key) ON DELETE CASCADE,
+    local_id INTEGER NOT NULL REFERENCES items(local_id) ON DELETE CASCADE,
+    PRIMARY KEY (scope_key, local_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scope_items_local
+    ON scope_items(local_id);
+
+CREATE TABLE IF NOT EXISTS view_entries (
+    scope_key TEXT NOT NULL REFERENCES scopes(scope_key) ON DELETE CASCADE,
+    parent_local_id INTEGER NOT NULL REFERENCES items(local_id) ON DELETE CASCADE,
+    display_name TEXT NOT NULL,
+    child_local_id INTEGER NOT NULL REFERENCES items(local_id) ON DELETE CASCADE,
+    PRIMARY KEY (scope_key, parent_local_id, display_name)
+);
+
+CREATE TABLE IF NOT EXISTS shortcut_targets (
+    shortcut_local_id INTEGER PRIMARY KEY REFERENCES items(local_id) ON DELETE CASCADE,
+    target_remote_id TEXT NOT NULL,
+    target_mime_type TEXT,
+    target_local_id INTEGER REFERENCES items(local_id) ON DELETE SET NULL,
+    broken INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRow {
     pub account_id: String,
@@ -298,6 +338,9 @@ pub struct ReplicaStats {
     pub dirty_files: i64,
     pub pending_operations: i64,
     pub unresolved_conflicts: i64,
+    pub scopes: i64,
+    pub shortcuts: i64,
+    pub broken_shortcuts: i64,
     pub latest_change_seq: i64,
 }
 
@@ -360,6 +403,7 @@ impl ReplicaDb {
             (2, MIGRATION_V2),
             (3, MIGRATION_V3),
             (4, MIGRATION_V4),
+            (5, MIGRATION_V5),
         ];
         for &(version, sql) in migrations {
             let applied: Option<i64> = self
@@ -639,7 +683,18 @@ impl ReplicaDb {
                    AND local_id != 1
                    AND created_local_only = 0
                    AND trashed = 0
-                   AND remote_file_id IS NOT NULL",
+                   AND drive_id IS NULL
+                   AND remote_file_id IS NOT NULL
+                   AND remote_file_id NOT LIKE '__oxdrive_%'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM scope_items si
+                       WHERE si.local_id = items.local_id
+                         AND si.scope_key = 'shared_with_me'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM scopes sc
+                       WHERE sc.root_local_id = items.local_id
+                   )",
             )?;
             let rows = stmt.query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let mut out = Vec::new();
@@ -676,7 +731,8 @@ impl ReplicaDb {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         // Drop dirents for trashed items OR items whose parent no longer resolves locally,
-        // NEVER clobbering local-only items or items with pending local namespace ops.
+        // NEVER clobbering local-only items, synthetic scope folders, `view_entries` anchors
+        // (e.g. `Shared with me` inaccessible-parent items), or items with pending local ops.
         tx.execute(
             "DELETE FROM dirents
              WHERE child_local_id IN (
@@ -689,6 +745,14 @@ impl ReplicaDb {
                  WHERE c.account_id = ?1
                    AND c.local_id != 1
                    AND c.created_local_only = 0
+                   AND COALESCE(c.remote_file_id, '') NOT LIKE '__oxdrive_%'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM scopes sc WHERE sc.root_local_id = c.local_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM view_entries ve
+                       WHERE ve.child_local_id = c.local_id AND c.trashed = 0
+                   )
                    AND NOT EXISTS (
                        SELECT 1 FROM operations o
                        WHERE o.local_id = c.local_id
@@ -839,11 +903,29 @@ impl ReplicaDb {
             let Some(cand) = row else {
                 continue;
             };
-            if cand.trashed != 0 || cand.parent_id.is_none() {
+            if cand.trashed != 0 {
                 tx.execute(
                     "DELETE FROM dirents WHERE child_local_id = ?1",
                     params![child_id],
                 )?;
+                tx.execute(
+                    "DELETE FROM view_entries WHERE child_local_id = ?1",
+                    params![child_id],
+                )?;
+                continue;
+            }
+            if cand.parent_id.is_none() {
+                let anchored_in_view: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM view_entries WHERE child_local_id = ?1",
+                    params![child_id],
+                    |r| r.get(0),
+                )?;
+                if anchored_in_view == 0 {
+                    tx.execute(
+                        "DELETE FROM dirents WHERE child_local_id = ?1",
+                        params![child_id],
+                    )?;
+                }
                 continue;
             }
             let parent_id = cand.parent_id.unwrap();
@@ -1497,6 +1579,17 @@ impl ReplicaDb {
             [],
             |r| r.get(0),
         )?;
+        let scopes: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM scopes", [], |r| r.get(0))?;
+        let shortcuts: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM shortcut_targets", [], |r| r.get(0))?;
+        let broken_shortcuts: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM shortcut_targets WHERE broken = 1",
+            [],
+            |r| r.get(0),
+        )?;
         let latest_change_seq: i64 =
             self.conn
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM local_changes", [], |r| {
@@ -1514,6 +1607,9 @@ impl ReplicaDb {
             dirty_files,
             pending_operations,
             unresolved_conflicts,
+            scopes,
+            shortcuts,
+            broken_shortcuts,
             latest_change_seq,
         })
     }
@@ -1527,7 +1623,7 @@ impl ReplicaDb {
     }
 }
 
-fn reconcile_single_dirent_tx(
+pub(crate) fn reconcile_single_dirent_tx(
     tx: &rusqlite::Transaction<'_>,
     child_id: i64,
     parent_id: i64,
@@ -1753,6 +1849,37 @@ fn upsert_remote_file_tx(
         )?;
         (LocalItemId(tx.last_insert_rowid()), true)
     };
+
+    // Phase 4: persist shortcut target metadata whenever Drive reports shortcutDetails.
+    if let Some(sc) = &file.shortcut_details {
+        let target_local: Option<i64> = tx
+            .query_row(
+                "SELECT local_id FROM items
+                 WHERE account_id = ?1 AND remote_file_id = ?2 AND trashed = 0",
+                params![account_id, sc.target_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let broken = i32::from(target_local.is_none());
+        tx.execute(
+            "INSERT INTO shortcut_targets (shortcut_local_id, target_remote_id, target_mime_type, target_local_id, broken, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(shortcut_local_id) DO UPDATE SET
+               target_remote_id = excluded.target_remote_id,
+               target_mime_type = excluded.target_mime_type,
+               target_local_id = excluded.target_local_id,
+               broken = excluded.broken,
+               updated_at = excluded.updated_at",
+            params![
+                local_id.0,
+                sc.target_id,
+                sc.target_mime_type,
+                target_local,
+                broken,
+                now
+            ],
+        )?;
+    }
 
     if emit_changes {
         tx.execute(

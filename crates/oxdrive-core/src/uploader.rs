@@ -535,8 +535,40 @@ impl UploadWorker {
             params![op.local_id.0, gen_num],
         )?;
 
-        // Step (a): Pre-upload `files.get`.
-        let remote_now = self.drive.get_file(&remote_id).await?;
+        // Step (a): Pre-upload `files.get` (handling 403/404 revocation-during-edit!).
+        let remote_now = match self.drive.get_file(&remote_id).await {
+            Ok(f) => f,
+            Err(CoreError::DriveApi {
+                status: 403 | 404,
+                message,
+            }) => {
+                return self
+                    .rescue_revoked_upload(
+                        op,
+                        &item,
+                        &item_path,
+                        gen_num,
+                        &gen_meta,
+                        &blob_path,
+                        &format!("remote access revoked before upload: {message}"),
+                    )
+                    .await;
+            }
+            Err(CoreError::NotFound(msg)) => {
+                return self
+                    .rescue_revoked_upload(
+                        op,
+                        &item,
+                        &item_path,
+                        gen_num,
+                        &gen_meta,
+                        &blob_path,
+                        &format!("remote file removed before upload: {msg}"),
+                    )
+                    .await;
+            }
+            Err(e) => return Err(e),
+        };
         let remote_ver = ContentVersion {
             head_revision_id: remote_now.file.head_revision_id.clone(),
             checksum: remote_now
@@ -545,6 +577,25 @@ impl UploadWorker {
                 .clone()
                 .or_else(|| remote_now.file.md5_checksum.clone()),
         };
+
+        if remote_now
+            .file
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| !c.can_edit)
+        {
+            return self
+                .rescue_revoked_upload(
+                    op,
+                    &item,
+                    &item_path,
+                    gen_num,
+                    &gen_meta,
+                    &blob_path,
+                    "write permission (canEdit) was revoked remotely before upload",
+                )
+                .await;
+        }
 
         if remote_now.file.trashed {
             // Remote was trashed while we had a local fsynced save -> NEVER drop bytes (Invariant 1)!
@@ -623,10 +674,10 @@ impl UploadWorker {
                 gen_meta.size,
                 None,
             )
-            .await?
+            .await
         {
-            Ok(uri) => uri,
-            Err(CoreError::Conflict { reason, .. }) => {
+            Ok(Ok(uri)) => uri,
+            Ok(Err(CoreError::Conflict { reason, .. })) => {
                 return self
                     .upload_local_conflict_copy(
                         op,
@@ -640,7 +691,23 @@ impl UploadWorker {
                     )
                     .await;
             }
-            Err(e) => return Err(e),
+            Err(CoreError::DriveApi {
+                status: 403 | 404,
+                message,
+            }) => {
+                return self
+                    .rescue_revoked_upload(
+                        op,
+                        &item,
+                        &item_path,
+                        gen_num,
+                        &gen_meta,
+                        &blob_path,
+                        &format!("remote access revoked during upload initiation: {message}"),
+                    )
+                    .await;
+            }
+            Ok(Err(e)) | Err(e) => return Err(e),
         };
 
         self.db.lock().unwrap().conn_mut().execute(
@@ -801,6 +868,62 @@ impl UploadWorker {
         Ok(OpOutcome::ConflictRecorded)
     }
 
+    /// Rescues a pending local edit whose remote file was revoked (`403`), removed (`404`),
+    /// or downgraded to read-only (`canEdit = false`) mid-edit by uploading a conflict copy
+    /// directly into the user's own `My Drive` root so zero fsynced bytes are lost (Invariant 1).
+    #[allow(clippy::too_many_arguments)]
+    async fn rescue_revoked_upload(
+        &self,
+        op: &OperationRow,
+        item: &crate::model::ItemRecord,
+        item_path: &str,
+        gen_num: i64,
+        gen_meta: &GenerationMeta,
+        blob_path: &Path,
+        reason: &str,
+    ) -> Result<OpOutcome> {
+        let my_drive_root_remote = {
+            let db = self.db.lock().unwrap();
+            db.get_account(&item.account_id)?
+                .and_then(|a| a.root_remote_id)
+        };
+        let copy_name = conflict_copy_name(&item.raw_name, "revoked conflict");
+        let copy = self
+            .drive
+            .create_file_resumable(
+                &CreateFileMetadata {
+                    id: None,
+                    name: copy_name,
+                    mime_type: Some(item.mime_type.clone()),
+                    parents: my_drive_root_remote.into_iter().collect(),
+                },
+                "application/octet-stream",
+                UploadPayload::File(blob_path.to_path_buf()),
+            )
+            .await?;
+
+        {
+            let mut db = self.db.lock().unwrap();
+            let tx = db
+                .conn_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE generations SET state = 'conflict' WHERE local_id = ?1 AND gen_num = ?2",
+                params![op.local_id.0, gen_num],
+            )?;
+            tx.execute("DELETE FROM operations WHERE op_id = ?1", params![op.op_id])?;
+            tx.commit()?;
+            db.record_conflict(
+                op.local_id,
+                item_path,
+                Some(&copy.file.id),
+                Some(&gen_meta.blob_id),
+                reason,
+            )?;
+        }
+        Ok(OpOutcome::ConflictRecorded)
+    }
+
     /// Inspects `revisions.list` after an upload commit; for any revision strictly between
     /// `base_rev` and `committed_rev`, streams it to disk and uploads it as a conflict copy
     /// so no concurrent remote write is ever silently destroyed (Invariant 2).
@@ -933,8 +1056,8 @@ impl UploadWorker {
             (None, None)
         };
 
-        let new_name = op.target_name.clone().unwrap_or(item.raw_name);
-        let updated = self
+        let new_name = op.target_name.clone().unwrap_or(item.raw_name.clone());
+        let updated = match self
             .drive
             .update_metadata(
                 &remote_id,
@@ -945,7 +1068,30 @@ impl UploadWorker {
                 add_parents,
                 remove_parents,
             )
-            .await?;
+            .await
+        {
+            Ok(f) => f,
+            Err(CoreError::DriveApi {
+                status: 403,
+                message,
+            }) => {
+                let mut db = self.db.lock().unwrap();
+                let path = db
+                    .item_virtual_path(op.local_id)
+                    .unwrap_or_else(|_| format!("/{}", item.raw_name));
+                db.conn_mut()
+                    .execute("DELETE FROM operations WHERE op_id = ?1", params![op.op_id])?;
+                db.record_conflict(
+                    op.local_id,
+                    &path,
+                    None,
+                    None,
+                    &format!("rename denied by Drive (403): {message}"),
+                )?;
+                return Ok(OpOutcome::ConflictRecorded);
+            }
+            Err(e) => return Err(e),
+        };
 
         let now = Utc::now().to_rfc3339();
         let mut db = self.db.lock().unwrap();
@@ -988,6 +1134,25 @@ impl UploadWorker {
 
         match self.drive.trash_file(&remote_id).await {
             Ok(_) | Err(CoreError::NotFound(_)) | Err(CoreError::DriveApi { status: 404, .. }) => {}
+            Err(CoreError::DriveApi {
+                status: 403,
+                message,
+            }) => {
+                let mut db = self.db.lock().unwrap();
+                let path = db
+                    .item_virtual_path(op.local_id)
+                    .unwrap_or_else(|_| format!("/{}", item.raw_name));
+                db.conn_mut()
+                    .execute("DELETE FROM operations WHERE op_id = ?1", params![op.op_id])?;
+                db.record_conflict(
+                    op.local_id,
+                    &path,
+                    None,
+                    None,
+                    &format!("trash denied by Drive (403): {message}"),
+                )?;
+                return Ok(OpOutcome::ConflictRecorded);
+            }
             Err(e) => return Err(e),
         }
 

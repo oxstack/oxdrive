@@ -69,15 +69,20 @@ impl ReplicaDb {
                 .conn_mut()
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-            let parent_meta: Option<(Option<String>, Option<String>)> = tx
+            let parent_meta: Option<(Option<String>, Option<String>, i32)> = tx
                 .query_row(
-                    "SELECT remote_file_id, drive_id FROM items WHERE local_id = ?1",
+                    "SELECT remote_file_id, drive_id, can_add_children FROM items WHERE local_id = ?1",
                     params![parent_id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let (parent_remote, parent_drive_id) =
+            let (parent_remote, parent_drive_id, parent_can_add) =
                 parent_meta.ok_or_else(|| CoreError::NotFound(format!("parent {parent_id}")))?;
+            if parent_can_add == 0 {
+                return Err(CoreError::PermissionDenied(format!(
+                    "parent {parent_id} does not allow adding children"
+                )));
+            }
 
             // Vim backup-rename coalescing: did an established item leave `(parent_id, name)`
             // via an unexecuted pending `rename` op?
@@ -232,15 +237,20 @@ impl ReplicaDb {
             let tx = self
                 .conn_mut()
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let parent_meta: Option<(Option<String>, Option<String>)> = tx
+            let parent_meta: Option<(Option<String>, Option<String>, i32)> = tx
                 .query_row(
-                    "SELECT remote_file_id, drive_id FROM items WHERE local_id = ?1",
+                    "SELECT remote_file_id, drive_id, can_add_children FROM items WHERE local_id = ?1",
                     params![parent_id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let (parent_remote, parent_drive_id) =
+            let (parent_remote, parent_drive_id, parent_can_add) =
                 parent_meta.ok_or_else(|| CoreError::NotFound(format!("parent {parent_id}")))?;
+            if parent_can_add == 0 {
+                return Err(CoreError::PermissionDenied(format!(
+                    "parent {parent_id} does not allow adding children"
+                )));
+            }
 
             tx.execute(
                 "INSERT INTO items (
@@ -303,37 +313,88 @@ impl ReplicaDb {
         let now_str = now.to_rfc3339();
         let not_before = (now + Duration::seconds(settle_secs)).to_rfc3339();
 
+        // Compute scope keys BEFORE opening the write transaction so cross-scope moves
+        // (My Drive <-> Shared drive, Shared drive A <-> B, Shared with me <-> My Drive)
+        // all return `CrossScopeUnsupported` (`EXDEV`).
+        let src_lookup_id: Option<LocalItemId> = self
+            .lookup_child(old_parent, old_name)?
+            .map(|d| d.item.local_id);
+        if let Some(sid) = src_lookup_id {
+            let src_scope = self.item_scope_key(sid)?;
+            let dst_scope = self.item_scope_key(new_parent)?;
+            if src_scope != dst_scope {
+                return Err(CoreError::CrossScopeUnsupported(format!(
+                    "{src_scope} -> {dst_scope}"
+                )));
+            }
+        }
+
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let src: (i64, Option<String>, Option<String>, String, Option<i64>) = tx
+        struct RenameSourceRow {
+            local_id: i64,
+            remote_file_id: Option<String>,
+            drive_id: Option<String>,
+            kind: String,
+            size: Option<i64>,
+            can_rename: i32,
+        }
+
+        let src: RenameSourceRow = tx
             .query_row(
-                "SELECT i.local_id, i.remote_file_id, i.drive_id, i.kind, i.size
+                "SELECT i.local_id, i.remote_file_id, i.drive_id, i.kind, i.size, i.can_rename
                  FROM dirents d JOIN items i ON i.local_id = d.child_local_id
                  WHERE d.parent_local_id = ?1 AND d.display_name = ?2",
                 params![old_parent.0, old_name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(RenameSourceRow {
+                        local_id: r.get(0)?,
+                        remote_file_id: r.get(1)?,
+                        drive_id: r.get(2)?,
+                        kind: r.get(3)?,
+                        size: r.get(4)?,
+                        can_rename: r.get(5)?,
+                    })
+                },
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("rename source {old_name}")))?;
 
-        let new_parent_meta: Option<(Option<String>, Option<String>)> = tx
+        let new_parent_meta: Option<(Option<String>, Option<String>, i32)> = tx
             .query_row(
-                "SELECT remote_file_id, drive_id FROM items WHERE local_id = ?1",
+                "SELECT remote_file_id, drive_id, can_add_children FROM items WHERE local_id = ?1",
                 params![new_parent.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let (new_parent_remote, new_parent_drive_id) = new_parent_meta
+        let (new_parent_remote, new_parent_drive_id, new_parent_can_add) = new_parent_meta
             .ok_or_else(|| CoreError::NotFound(format!("rename target parent {new_parent}")))?;
 
-        let (src_id, src_remote, src_drive_id, src_kind, src_size) = src;
+        let RenameSourceRow {
+            local_id: src_id,
+            remote_file_id: src_remote,
+            drive_id: src_drive_id,
+            kind: src_kind,
+            size: src_size,
+            can_rename: src_can_rename,
+        } = src;
         if src_drive_id != new_parent_drive_id {
             return Err(CoreError::CrossScopeUnsupported(format!(
                 "{} -> {}",
                 src_drive_id.unwrap_or_else(|| "my_drive".into()),
                 new_parent_drive_id.unwrap_or_else(|| "my_drive".into()),
+            )));
+        }
+        if src_remote.is_some() && src_can_rename == 0 {
+            return Err(CoreError::PermissionDenied(format!(
+                "item {old_name} does not have canRename capability"
+            )));
+        }
+        if new_parent != old_parent && new_parent_can_add == 0 {
+            return Err(CoreError::PermissionDenied(format!(
+                "target parent {new_parent} does not allow adding children"
             )));
         }
 
@@ -343,12 +404,14 @@ impl ReplicaDb {
             kind: String,
             head_revision_id: Option<String>,
             checksum: Option<String>,
+            can_edit: i32,
+            can_trash: i32,
         }
 
         let dst: Option<RenameTargetRow> = tx
             .query_row(
                 "SELECT i.local_id, i.remote_file_id, i.kind, i.head_revision_id,
-                        COALESCE(i.sha256_checksum, i.md5_checksum)
+                        COALESCE(i.sha256_checksum, i.md5_checksum), i.can_edit, i.can_trash
                  FROM dirents d JOIN items i ON i.local_id = d.child_local_id
                  WHERE d.parent_local_id = ?1 AND d.display_name = ?2",
                 params![new_parent.0, new_name],
@@ -359,6 +422,8 @@ impl ReplicaDb {
                         kind: r.get(2)?,
                         head_revision_id: r.get(3)?,
                         checksum: r.get(4)?,
+                        can_edit: r.get(5)?,
+                        can_trash: r.get(6)?,
                     })
                 },
             )
@@ -370,6 +435,8 @@ impl ReplicaDb {
             kind: dst_kind,
             head_revision_id: dst_rev,
             checksum: dst_checksum,
+            can_edit: dst_can_edit,
+            can_trash: dst_can_trash,
         }) = dst
         {
             if src_id == dst_id {
@@ -386,6 +453,11 @@ impl ReplicaDb {
                 && src_kind == "file"
                 && dst_kind == "file"
             {
+                if dst_can_edit == 0 {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "target {new_name} does not have canEdit capability"
+                    )));
+                }
                 // Preserve `dst`'s original base version if `dst` already had a dirty marker,
                 // otherwise use `dst`'s synced remote head revision / checksum.
                 let existing_dst_base: Option<(Option<String>, Option<String>)> = tx
@@ -503,6 +575,11 @@ impl ReplicaDb {
                 tx.execute("DELETE FROM items WHERE local_id = ?1", params![dst_id])?;
             } else {
                 // Case C: Established `src` replacing established `dst` -> trash `dst`.
+                if dst_can_trash == 0 {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "target {new_name} does not have canTrash capability"
+                    )));
+                }
                 tx.execute(
                     "DELETE FROM dirents WHERE child_local_id = ?1",
                     params![dst_id],
@@ -683,18 +760,23 @@ impl ReplicaDb {
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let target: (i64, Option<String>, String) = tx
+        let target: (i64, Option<String>, String, i32) = tx
             .query_row(
-                "SELECT i.local_id, i.remote_file_id, i.kind
+                "SELECT i.local_id, i.remote_file_id, i.kind, i.can_trash
                  FROM dirents d JOIN items i ON i.local_id = d.child_local_id
                  WHERE d.parent_local_id = ?1 AND d.display_name = ?2",
                 params![parent_id.0, name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("remove target {name}")))?;
 
-        let (target_id, remote_id, kind) = target;
+        let (target_id, remote_id, kind, can_trash) = target;
+        if remote_id.is_some() && can_trash == 0 {
+            return Err(CoreError::PermissionDenied(format!(
+                "item {name} does not have canTrash capability"
+            )));
+        }
         if expect_folder {
             if kind != "folder" {
                 return Err(CoreError::Io(std::io::Error::new(
@@ -1012,43 +1094,44 @@ impl ReplicaDb {
             params![local_id.0, size as i64, now_str],
         )?;
 
-        if trashed == 0 {
-            if remote_file_id.is_none() {
-                if !is_ephemeral_name(&raw_name) {
-                    let updated = tx.execute(
-                        "UPDATE operations
-                         SET generation = ?2, updated_at = ?3
-                         WHERE local_id = ?1 AND op_type = 'create_file'",
-                        params![local_id.0, next_gen, now_str],
+        // Always queue upload for established items even if `trashed == 1` (e.g., remote
+        // revocation arrived while a dirty working file was waiting to snapshot), so
+        // `UploadWorker` rescues the fsynced bytes into a My Drive conflict copy (Invariant 1)!
+        if remote_file_id.is_none() {
+            if trashed == 0 && !is_ephemeral_name(&raw_name) {
+                let updated = tx.execute(
+                    "UPDATE operations
+                     SET generation = ?2, updated_at = ?3
+                     WHERE local_id = ?1 AND op_type = 'create_file'",
+                    params![local_id.0, next_gen, now_str],
+                )?;
+                if updated == 0 {
+                    let parent_id: Option<i64> = tx
+                        .query_row(
+                            "SELECT parent_local_id FROM dirents WHERE child_local_id = ?1",
+                            params![local_id.0],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    tx.execute(
+                        "INSERT INTO operations (
+                            op_id, op_type, local_id, target_parent_id, target_name,
+                            generation, not_before, created_at, updated_at
+                         ) VALUES (?1, 'create_file', ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            local_id.0,
+                            parent_id,
+                            raw_name,
+                            next_gen,
+                            not_before,
+                            now_str
+                        ],
                     )?;
-                    if updated == 0 {
-                        let parent_id: Option<i64> = tx
-                            .query_row(
-                                "SELECT parent_local_id FROM dirents WHERE child_local_id = ?1",
-                                params![local_id.0],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        tx.execute(
-                            "INSERT INTO operations (
-                                op_id, op_type, local_id, target_parent_id, target_name,
-                                generation, not_before, created_at, updated_at
-                             ) VALUES (?1, 'create_file', ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                            params![
-                                Uuid::new_v4().to_string(),
-                                local_id.0,
-                                parent_id,
-                                raw_name,
-                                next_gen,
-                                not_before,
-                                now_str
-                            ],
-                        )?;
-                    }
                 }
-            } else {
-                upsert_upload_content_op_tx(&tx, local_id.0, next_gen, &not_before, &now_str)?;
             }
+        } else {
+            upsert_upload_content_op_tx(&tx, local_id.0, next_gen, &not_before, &now_str)?;
         }
 
         // Only clear the dirty marker if no newer fsync arrived concurrently during snapshotting!

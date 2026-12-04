@@ -10,7 +10,7 @@ use crate::drive::{
     AboutResponse, AboutUser, ChangeItem, ChangeListResponse, CreateFileMetadata, DriveApi,
     DriveCapabilitiesDto, DriveFile, DriveListResponse, DriveRevision, FileListResponse,
     FileWithEtag, GeneratedIdsResponse, ListFilesParams, RevisionListResponse, SharedDrive,
-    StorageQuota, UpdateFileMetadata, UploadOutcome, UploadPayload,
+    ShortcutDetailsDto, StorageQuota, UpdateFileMetadata, UploadOutcome, UploadPayload,
 };
 use crate::error::{CoreError, Result};
 
@@ -78,6 +78,8 @@ struct FakeDriveState {
     files: BTreeMap<String, StoredEntry>,
     shared_drives: Vec<SharedDrive>,
     changes: Vec<ChangeItem>,
+    drive_changes: HashMap<String, Vec<ChangeItem>>,
+    revoked_file_ids: std::collections::HashSet<String>,
     sessions: HashMap<String, PendingSession>,
     faults: FaultConfig,
     range_requests: u64,
@@ -138,6 +140,8 @@ impl FakeDrive {
                 files,
                 shared_drives: Vec::new(),
                 changes: Vec::new(),
+                drive_changes: HashMap::new(),
+                revoked_file_ids: std::collections::HashSet::new(),
                 sessions: HashMap::new(),
                 faults: FaultConfig::default(),
                 range_requests: 0,
@@ -163,12 +167,337 @@ impl FakeDrive {
     }
 
     pub fn add_shared_drive(&self, id: impl Into<String>, name: impl Into<String>) {
+        let id = id.into();
+        let name = name.into();
         let mut s = self.state.lock().unwrap();
         s.shared_drives.push(SharedDrive {
-            id: id.into(),
-            name: name.into(),
+            id: id.clone(),
+            name,
             hidden: false,
         });
+        s.drive_changes.entry(id).or_default();
+    }
+
+    /// Seeds a file or folder inside a member Shared Drive (emitted on that drive's dedicated
+    /// `changes.list(driveId=...)` feed, NOT on the user feed!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_shared_drive_file(
+        &self,
+        drive_id: &str,
+        id: Option<String>,
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        parents: Vec<String>,
+        body: impl Into<Bytes>,
+        capabilities: DriveCapabilitiesDto,
+    ) -> DriveFile {
+        let mut s = self.state.lock().unwrap();
+        let file_id = id.unwrap_or_else(|| {
+            let n = s.next_id;
+            s.next_id += 1;
+            format!("fake-sd-file-{n}")
+        });
+        let rev_id = {
+            let r = s.next_rev;
+            s.next_rev += 1;
+            format!("rev-{r}")
+        };
+        let body = body.into();
+        let is_folder = mime_type.into();
+        let sha256 = if is_folder == "application/vnd.google-apps.folder" {
+            None
+        } else {
+            Some(hex::encode(Sha256::digest(&body)))
+        };
+        let now = Utc::now();
+        let file = DriveFile {
+            id: file_id.clone(),
+            name: name.into(),
+            mime_type: is_folder.clone(),
+            parents,
+            drive_id: Some(drive_id.to_string()),
+            size: if is_folder == "application/vnd.google-apps.folder" {
+                None
+            } else {
+                Some(body.len().to_string())
+            },
+            md5_checksum: None,
+            sha256_checksum: sha256,
+            version: Some("1".into()),
+            head_revision_id: if is_folder == "application/vnd.google-apps.folder" {
+                None
+            } else {
+                Some(rev_id.clone())
+            },
+            web_view_link: Some(format!("https://drive.google.com/file/d/{file_id}/view")),
+            trashed: false,
+            modified_time: Some(now),
+            capabilities: Some(capabilities),
+            shortcut_details: None,
+        };
+        let revisions = if is_folder == "application/vnd.google-apps.folder" {
+            Vec::new()
+        } else {
+            vec![(
+                DriveRevision {
+                    id: rev_id,
+                    mime_type: Some(file.mime_type.clone()),
+                    modified_time: Some(now),
+                    md5_checksum: None,
+                    size: file.size.clone(),
+                },
+                body.clone(),
+            )]
+        };
+        let etag = format!("\"{file_id}-v1\"");
+        s.files.insert(
+            file_id.clone(),
+            StoredEntry {
+                file: file.clone(),
+                etag,
+                body,
+                revisions,
+                shared_with_me: false,
+                owned_by_me: false,
+            },
+        );
+        s.drive_changes
+            .entry(drive_id.to_string())
+            .or_default()
+            .push(ChangeItem {
+                change_type: Some("file".into()),
+                file_id: Some(file_id),
+                drive_id: Some(drive_id.to_string()),
+                removed: false,
+                file: Some(file.clone()),
+                drive: None,
+            });
+        file
+    }
+
+    /// Seeds a direct non-member share or inaccessible-parent item visible via `sharedWithMe`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_direct_share(
+        &self,
+        id: Option<String>,
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        foreign_drive_id: Option<String>,
+        parents: Vec<String>,
+        body: impl Into<Bytes>,
+        capabilities: DriveCapabilitiesDto,
+    ) -> DriveFile {
+        let mut s = self.state.lock().unwrap();
+        let file_id = id.unwrap_or_else(|| {
+            let n = s.next_id;
+            s.next_id += 1;
+            format!("fake-share-{n}")
+        });
+        let rev_id = {
+            let r = s.next_rev;
+            s.next_rev += 1;
+            format!("rev-{r}")
+        };
+        let body = body.into();
+        let mime = mime_type.into();
+        let is_folder = mime == "application/vnd.google-apps.folder";
+        let sha256 = if is_folder {
+            None
+        } else {
+            Some(hex::encode(Sha256::digest(&body)))
+        };
+        let now = Utc::now();
+        let file = DriveFile {
+            id: file_id.clone(),
+            name: name.into(),
+            mime_type: mime,
+            parents,
+            drive_id: foreign_drive_id.clone(),
+            size: if is_folder {
+                None
+            } else {
+                Some(body.len().to_string())
+            },
+            md5_checksum: None,
+            sha256_checksum: sha256,
+            version: Some("1".into()),
+            head_revision_id: if is_folder {
+                None
+            } else {
+                Some(rev_id.clone())
+            },
+            web_view_link: Some(format!("https://drive.google.com/file/d/{file_id}/view")),
+            trashed: false,
+            modified_time: Some(now),
+            capabilities: Some(capabilities),
+            shortcut_details: None,
+        };
+        let revisions = if is_folder {
+            Vec::new()
+        } else {
+            vec![(
+                DriveRevision {
+                    id: rev_id,
+                    mime_type: Some(file.mime_type.clone()),
+                    modified_time: Some(now),
+                    md5_checksum: None,
+                    size: file.size.clone(),
+                },
+                body.clone(),
+            )]
+        };
+        let etag = format!("\"{file_id}-v1\"");
+        s.files.insert(
+            file_id.clone(),
+            StoredEntry {
+                file: file.clone(),
+                etag,
+                body,
+                revisions,
+                shared_with_me: true,
+                owned_by_me: false,
+            },
+        );
+        s.changes.push(ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id),
+            drive_id: foreign_drive_id,
+            removed: false,
+            file: Some(file.clone()),
+            drive: None,
+        });
+        file
+    }
+
+    /// Seeds a Google Drive shortcut pointing to `target_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_shortcut(
+        &self,
+        id: Option<String>,
+        name: impl Into<String>,
+        parents: Vec<String>,
+        drive_id: Option<String>,
+        target_id: impl Into<String>,
+        target_mime_type: Option<String>,
+        shared_with_me: bool,
+    ) -> DriveFile {
+        let mut s = self.state.lock().unwrap();
+        let file_id = id.unwrap_or_else(|| {
+            let n = s.next_id;
+            s.next_id += 1;
+            format!("fake-shortcut-{n}")
+        });
+        let now = Utc::now();
+        let file = DriveFile {
+            id: file_id.clone(),
+            name: name.into(),
+            mime_type: "application/vnd.google-apps.shortcut".into(),
+            parents,
+            drive_id: drive_id.clone(),
+            size: None,
+            md5_checksum: None,
+            sha256_checksum: None,
+            version: Some("1".into()),
+            head_revision_id: None,
+            web_view_link: Some(format!("https://drive.google.com/file/d/{file_id}/view")),
+            trashed: false,
+            modified_time: Some(now),
+            capabilities: Some(DriveCapabilitiesDto {
+                can_download: true,
+                can_edit: false,
+                can_rename: true,
+                can_trash: true,
+                can_add_children: false,
+            }),
+            shortcut_details: Some(ShortcutDetailsDto {
+                target_id: target_id.into(),
+                target_mime_type,
+                target_resource_key: None,
+            }),
+        };
+        let etag = format!("\"{file_id}-v1\"");
+        s.files.insert(
+            file_id.clone(),
+            StoredEntry {
+                file: file.clone(),
+                etag,
+                body: Bytes::new(),
+                revisions: Vec::new(),
+                shared_with_me,
+                owned_by_me: !shared_with_me && drive_id.is_none(),
+            },
+        );
+        let ch = ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id),
+            drive_id: drive_id.clone(),
+            removed: false,
+            file: Some(file.clone()),
+            drive: None,
+        };
+        if let Some(did) = drive_id
+            && s.drive_changes.contains_key(&did)
+        {
+            s.drive_changes.get_mut(&did).unwrap().push(ch);
+        } else {
+            s.changes.push(ch);
+        }
+        file
+    }
+
+    /// Simulates revoking the user's access to `file_id`: emits `removed = true` on its feed
+    /// and causes subsequent Drive API calls for `file_id` to fail with HTTP 403!
+    pub fn revoke_access(&self, file_id: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.revoked_file_ids.insert(file_id.to_string());
+        let drive_id = if let Some(entry) = s.files.get_mut(file_id) {
+            entry.shared_with_me = false;
+            entry.file.drive_id.clone()
+        } else {
+            None
+        };
+        let ch = ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id.to_string()),
+            drive_id: drive_id.clone(),
+            removed: true,
+            file: None,
+            drive: None,
+        };
+        if let Some(did) = drive_id
+            && s.drive_changes.contains_key(&did)
+        {
+            s.drive_changes.get_mut(&did).unwrap().push(ch);
+        } else {
+            s.changes.push(ch);
+        }
+    }
+
+    /// Updates the Drive capability flags for `file_id` (and emits a change event).
+    pub fn set_file_capabilities(&self, file_id: &str, caps: DriveCapabilitiesDto) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        let entry = s
+            .files
+            .get_mut(file_id)
+            .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+        entry.file.capabilities = Some(caps);
+        let updated = entry.file.clone();
+        let ch = ChangeItem {
+            change_type: Some("file".into()),
+            file_id: Some(file_id.to_string()),
+            drive_id: updated.drive_id.clone(),
+            removed: false,
+            file: Some(updated.clone()),
+            drive: None,
+        };
+        if let Some(did) = updated.drive_id
+            && s.drive_changes.contains_key(&did)
+        {
+            s.drive_changes.get_mut(&did).unwrap().push(ch);
+        } else {
+            s.changes.push(ch);
+        }
+        Ok(())
     }
 
     /// Returns the raw remote body for a given `file_id` (for simulator invariant assertions).
@@ -494,18 +823,24 @@ impl DriveApi for FakeDrive {
             .query
             .as_deref()
             .is_some_and(|q| q.contains("'me' in owners"));
+        let want_drive = (params.corpora.as_deref() == Some("drive"))
+            .then_some(params.drive_id.as_deref())
+            .flatten();
         let all_files: Vec<DriveFile> = s
             .files
             .values()
             .filter(|e| e.file.id != "fake-root")
             .filter(|e| !e.file.trashed)
+            .filter(|e| !s.revoked_file_ids.contains(&e.file.id))
             .filter(|e| {
-                if want_shared {
+                if let Some(did) = want_drive {
+                    e.file.drive_id.as_deref() == Some(did) && e.file.id != did
+                } else if want_shared {
                     e.shared_with_me
                 } else if want_only_owned {
-                    e.owned_by_me && !e.shared_with_me
+                    e.owned_by_me && !e.shared_with_me && e.file.drive_id.is_none()
                 } else {
-                    !e.shared_with_me
+                    !e.shared_with_me && e.file.drive_id.is_none()
                 }
             })
             .map(|e| e.file.clone())
@@ -541,6 +876,12 @@ impl DriveApi for FakeDrive {
 
     async fn get_file(&self, file_id: &str) -> Result<FileWithEtag> {
         let s = self.state.lock().unwrap();
+        if s.revoked_file_ids.contains(file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("access revoked for {file_id}"),
+            });
+        }
         let resolved_id = if file_id == "root" {
             "fake-root"
         } else {
@@ -558,6 +899,12 @@ impl DriveApi for FakeDrive {
 
     async fn download_file(&self, file_id: &str) -> Result<Bytes> {
         let mut s = self.state.lock().unwrap();
+        if s.revoked_file_ids.contains(file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("access revoked for {file_id}"),
+            });
+        }
         if s.faults.failing_file_ids.iter().any(|id| id == file_id) {
             return Err(CoreError::DriveApi {
                 status: 403,
@@ -612,6 +959,12 @@ impl DriveApi for FakeDrive {
     ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>> {
         let (body, chunk_size, fail_mid, delay_ms) = {
             let mut s = self.state.lock().unwrap();
+            if s.revoked_file_ids.contains(file_id) {
+                return Err(CoreError::DriveApi {
+                    status: 403,
+                    message: format!("access revoked for {file_id}"),
+                });
+            }
             if s.faults.failing_file_ids.iter().any(|id| id == file_id) {
                 return Err(CoreError::DriveApi {
                     status: 403,
@@ -741,15 +1094,19 @@ impl DriveApi for FakeDrive {
         })
     }
 
-    async fn get_start_page_token(&self, _drive_id: Option<&str>) -> Result<String> {
+    async fn get_start_page_token(&self, drive_id: Option<&str>) -> Result<String> {
         let s = self.state.lock().unwrap();
-        Ok((s.changes.len() + 1).to_string())
+        let len = match drive_id {
+            Some(did) => s.drive_changes.get(did).map(Vec::len).unwrap_or(0),
+            None => s.changes.len(),
+        };
+        Ok((len + 1).to_string())
     }
 
     async fn list_changes(
         &self,
         page_token: &str,
-        _drive_id: Option<&str>,
+        drive_id: Option<&str>,
     ) -> Result<ChangeListResponse> {
         let mut s = self.state.lock().unwrap();
         if s.faults.expire_next_page_token {
@@ -767,11 +1124,16 @@ impl DriveApi for FakeDrive {
             });
         }
         let start_idx = page_token.parse::<usize>().unwrap_or(1).saturating_sub(1);
-        let mut changes = if start_idx < s.changes.len() {
-            s.changes[start_idx..].to_vec()
+        let feed_vec: &[ChangeItem] = match drive_id {
+            Some(did) => s.drive_changes.get(did).map(Vec::as_slice).unwrap_or(&[]),
+            None => s.changes.as_slice(),
+        };
+        let mut changes = if start_idx < feed_vec.len() {
+            feed_vec[start_idx..].to_vec()
         } else {
             Vec::new()
         };
+        let new_start = (feed_vec.len() + 1).to_string();
         if s.faults.reorder_next_changes && changes.len() > 1 {
             s.faults.reorder_next_changes = false;
             changes.reverse();
@@ -781,7 +1143,6 @@ impl DriveApi for FakeDrive {
             let dup = changes.clone();
             changes.extend(dup);
         }
-        let new_start = (s.changes.len() + 1).to_string();
         Ok(ChangeListResponse {
             changes,
             next_page_token: None,
@@ -836,6 +1197,12 @@ impl DriveApi for FakeDrive {
         remove_parents: Option<&str>,
     ) -> Result<FileWithEtag> {
         let mut s = self.state.lock().unwrap();
+        if s.revoked_file_ids.contains(file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("access revoked for {file_id}"),
+            });
+        }
         if s.faults.fail_next_uploads > 0 {
             s.faults.fail_next_uploads -= 1;
             return Err(CoreError::DriveApi {
@@ -960,6 +1327,12 @@ impl DriveApi for FakeDrive {
         _if_match: Option<&str>,
     ) -> Result<Result<String>> {
         let mut s = self.state.lock().unwrap();
+        if s.revoked_file_ids.contains(file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("access revoked for {file_id}"),
+            });
+        }
         if !s.files.contains_key(file_id) {
             return Err(CoreError::NotFound(file_id.into()));
         }
@@ -996,6 +1369,12 @@ impl DriveApi for FakeDrive {
             .sessions
             .remove(session_uri)
             .ok_or_else(|| CoreError::NotFound(session_uri.into()))?;
+        if s.revoked_file_ids.contains(&session.file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("access revoked for {}", session.file_id),
+            });
+        }
 
         // Simulate a concurrent remote writer committing right in the race window between
         // the client's pre-upload `files.get` and our `commit_resumable_upload`!
@@ -1122,6 +1501,12 @@ impl DriveApi for FakeDrive {
 
     async fn trash_file(&self, file_id: &str) -> Result<FileWithEtag> {
         let mut s = self.state.lock().unwrap();
+        if s.revoked_file_ids.contains(file_id) {
+            return Err(CoreError::DriveApi {
+                status: 403,
+                message: format!("access revoked for {file_id}"),
+            });
+        }
         if s.faults.fail_next_uploads > 0 {
             s.faults.fail_next_uploads -= 1;
             return Err(CoreError::DriveApi {

@@ -11,6 +11,7 @@ pub mod hydrator;
 pub mod model;
 pub mod probe;
 pub mod protocol;
+pub mod scopes;
 pub mod sync;
 pub mod uploader;
 

@@ -99,7 +99,7 @@ async fn smoke_probe_against_wiremock_http_client() {
     assert_eq!(report.shared_drives_discovered, 1);
     assert_eq!(report.my_drive_sample_count, 1);
     assert_eq!(report.shared_with_me_sample_count, 1);
-    assert_eq!(report.db_schema_version, 4);
+    assert_eq!(report.db_schema_version, 5);
     assert_eq!(report.db_accounts, 1);
 
     let acct = db.get_account("default").unwrap().unwrap();
