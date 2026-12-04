@@ -20,8 +20,14 @@ pub struct FaultConfig {
     pub enforce_if_match: bool,
     /// Fail the next N download requests with HTTP 503.
     pub fail_next_downloads: usize,
+    /// Fail a streaming download mid-transfer after sending the first chunk.
+    pub fail_mid_stream: bool,
+    /// Chunk size used by `download_stream` (default 64 KiB).
+    pub stream_chunk_size: usize,
     /// Fail the next N change list requests with HTTP 500.
     pub fail_next_changes: usize,
+    /// Fail the next N `list_files` crawl pages with HTTP 500.
+    pub fail_next_list_files: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -61,19 +67,57 @@ pub struct FakeDrive {
 
 impl FakeDrive {
     pub fn new(email: impl Into<String>) -> Self {
+        let mut files = BTreeMap::new();
+        let root_file = DriveFile {
+            id: "fake-root".into(),
+            name: "My Drive".into(),
+            mime_type: "application/vnd.google-apps.folder".into(),
+            parents: Vec::new(),
+            drive_id: None,
+            size: None,
+            md5_checksum: None,
+            sha256_checksum: None,
+            version: Some("1".into()),
+            head_revision_id: None,
+            web_view_link: None,
+            trashed: false,
+            modified_time: Some(Utc::now()),
+            capabilities: Some(DriveCapabilitiesDto {
+                can_download: false,
+                can_edit: true,
+                can_rename: false,
+                can_trash: false,
+                can_add_children: true,
+            }),
+            shortcut_details: None,
+        };
+        files.insert(
+            "fake-root".into(),
+            StoredEntry {
+                file: root_file,
+                etag: "\"fake-root-v1\"".into(),
+                body: Bytes::new(),
+                revisions: Vec::new(),
+                shared_with_me: false,
+            },
+        );
         Self {
             state: Mutex::new(FakeDriveState {
                 email: email.into(),
                 next_id: 1,
                 next_rev: 1,
                 next_session: 1,
-                files: BTreeMap::new(),
+                files,
                 shared_drives: Vec::new(),
                 changes: Vec::new(),
                 sessions: HashMap::new(),
                 faults: FaultConfig::default(),
             }),
         }
+    }
+
+    pub fn root_id(&self) -> &'static str {
+        "fake-root"
     }
 
     pub fn set_faults(&self, faults: FaultConfig) {
@@ -237,7 +281,14 @@ impl DriveApi for FakeDrive {
     }
 
     async fn list_files(&self, params: &ListFilesParams) -> Result<FileListResponse> {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        if s.faults.fail_next_list_files > 0 {
+            s.faults.fail_next_list_files -= 1;
+            return Err(CoreError::DriveApi {
+                status: 500,
+                message: "injected list_files fault".into(),
+            });
+        }
         let want_shared = params
             .query
             .as_deref()
@@ -245,6 +296,7 @@ impl DriveApi for FakeDrive {
         let files: Vec<DriveFile> = s
             .files
             .values()
+            .filter(|e| e.file.id != "fake-root")
             .filter(|e| !e.file.trashed)
             .filter(|e| {
                 if want_shared {
@@ -264,9 +316,14 @@ impl DriveApi for FakeDrive {
 
     async fn get_file(&self, file_id: &str) -> Result<FileWithEtag> {
         let s = self.state.lock().unwrap();
+        let resolved_id = if file_id == "root" {
+            "fake-root"
+        } else {
+            file_id
+        };
         let entry = s
             .files
-            .get(file_id)
+            .get(resolved_id)
             .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
         Ok(FileWithEtag {
             file: entry.file.clone(),
@@ -288,6 +345,56 @@ impl DriveApi for FakeDrive {
             .get(file_id)
             .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
         Ok(entry.body.clone())
+    }
+
+    async fn download_stream(
+        &self,
+        file_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>> {
+        let (body, chunk_size, fail_mid) = {
+            let mut s = self.state.lock().unwrap();
+            if s.faults.fail_next_downloads > 0 {
+                s.faults.fail_next_downloads -= 1;
+                return Err(CoreError::DriveApi {
+                    status: 503,
+                    message: "injected download fault".into(),
+                });
+            }
+            let entry = s
+                .files
+                .get(file_id)
+                .ok_or_else(|| CoreError::NotFound(file_id.into()))?;
+            let chunk_size = if s.faults.stream_chunk_size == 0 {
+                64 * 1024
+            } else {
+                s.faults.stream_chunk_size
+            };
+            let fail_mid = s.faults.fail_mid_stream;
+            (entry.body.clone(), chunk_size, fail_mid)
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut offset = 0usize;
+            while offset < body.len() {
+                let end = (offset + chunk_size).min(body.len());
+                let chunk = body.slice(offset..end);
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+                offset = end;
+                if fail_mid && offset < body.len() {
+                    let _ = tx
+                        .send(Err(CoreError::DriveApi {
+                            status: 503,
+                            message: "injected mid-stream failure".into(),
+                        }))
+                        .await;
+                    return;
+                }
+            }
+        });
+        Ok(rx)
     }
 
     async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse> {

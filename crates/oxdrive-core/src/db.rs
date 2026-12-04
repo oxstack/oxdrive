@@ -2,12 +2,15 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::json;
 
+use crate::drive::DriveFile;
 use crate::error::Result;
+use crate::model::{
+    Capabilities, ContentVersion, ItemKind, ItemRecord, LocalChangeEvent, LocalItemId,
+};
 
-/// Phase 0 migration: only the `accounts` table is created now.
-/// Later phase tables (`cursors`, `items`, `dirents`, `blobs`, `local_changes`, etc.)
-/// are added by subsequent migrations in the phase that first uses them (DESIGN.md Section 4).
+/// Phase 0 migration: `accounts` table. Never edited once shipped.
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
     account_id TEXT PRIMARY KEY,
@@ -17,6 +20,88 @@ CREATE TABLE IF NOT EXISTS accounts (
     quota_limit INTEGER,
     quota_usage INTEGER,
     updated_at TEXT NOT NULL
+);
+"#;
+
+/// Phase 1 migration: read-only `My Drive` replica (`cursors`, `items`, `dirents`, `blobs`, `local_changes`).
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS cursors (
+    feed_key TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    start_page_token TEXT,
+    next_page_token TEXT,
+    bootstrap_state TEXT NOT NULL DEFAULT 'pending',
+    last_synced_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS items (
+    local_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    remote_file_id TEXT,
+    parent_remote_id TEXT,
+    drive_id TEXT,
+    kind TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    raw_name TEXT NOT NULL,
+    size INTEGER,
+    md5_checksum TEXT,
+    sha256_checksum TEXT,
+    head_revision_id TEXT,
+    remote_version INTEGER,
+    web_view_link TEXT,
+    trashed INTEGER NOT NULL DEFAULT 0,
+    created_local_only INTEGER NOT NULL DEFAULT 0,
+    can_download INTEGER NOT NULL DEFAULT 1,
+    can_edit INTEGER NOT NULL DEFAULT 0,
+    can_rename INTEGER NOT NULL DEFAULT 0,
+    can_trash INTEGER NOT NULL DEFAULT 0,
+    can_add_children INTEGER NOT NULL DEFAULT 0,
+    modified_time TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_items_account_remote
+    ON items(account_id, remote_file_id)
+    WHERE remote_file_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_items_parent_remote
+    ON items(account_id, parent_remote_id);
+
+CREATE TABLE IF NOT EXISTS dirents (
+    parent_local_id INTEGER NOT NULL,
+    display_name TEXT NOT NULL,
+    child_local_id INTEGER NOT NULL UNIQUE REFERENCES items(local_id) ON DELETE CASCADE,
+    PRIMARY KEY (parent_local_id, display_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dirents_parent
+    ON dirents(parent_local_id);
+
+CREATE TABLE IF NOT EXISTS blobs (
+    blob_id TEXT PRIMARY KEY,
+    local_id INTEGER REFERENCES items(local_id) ON DELETE SET NULL,
+    content_rev TEXT,
+    content_checksum TEXT,
+    rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    state TEXT NOT NULL,
+    last_accessed TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_blobs_item_state
+    ON blobs(local_id, state);
+
+CREATE INDEX IF NOT EXISTS idx_blobs_lru
+    ON blobs(state, last_accessed);
+
+CREATE TABLE IF NOT EXISTS local_changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    local_id INTEGER NOT NULL,
+    change_kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 "#;
 
@@ -32,9 +117,44 @@ pub struct AccountRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct FeedCursor {
+    pub feed_key: String,
+    pub account_id: String,
+    pub start_page_token: Option<String>,
+    pub next_page_token: Option<String>,
+    pub bootstrap_state: String,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirentRecord {
+    pub parent_local_id: LocalItemId,
+    pub display_name: String,
+    pub item: ItemRecord,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlobRow {
+    pub blob_id: String,
+    pub local_id: Option<LocalItemId>,
+    pub content_rev: Option<String>,
+    pub content_checksum: Option<String>,
+    pub rel_path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub state: String,
+    pub last_accessed: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ReplicaStats {
     pub schema_version: i64,
     pub accounts: i64,
+    pub items: i64,
+    pub dirents: i64,
+    pub blobs: i64,
+    pub cached_bytes: u64,
+    pub latest_change_seq: i64,
 }
 
 /// Single-writer SQLite WAL database for the local replica.
@@ -77,25 +197,28 @@ impl ReplicaDb {
             );",
         )?;
 
-        let applied: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        if applied.is_none() {
-            let tx = self
+        let migrations: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2)];
+        for &(version, sql) in migrations {
+            let applied: Option<i64> = self
                 .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(MIGRATION_V1)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![1i64, Utc::now().to_rfc3339()],
-            )?;
-            tx.commit()?;
+                .query_row(
+                    "SELECT version FROM schema_migrations WHERE version = ?1",
+                    params![version],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if applied.is_none() {
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute_batch(sql)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![version, Utc::now().to_rfc3339()],
+                )?;
+                tx.commit()?;
+            }
         }
         Ok(())
     }
@@ -148,14 +271,493 @@ impl ReplicaDb {
                         root_remote_id: r.get(3)?,
                         quota_limit: r.get(4)?,
                         quota_usage: r.get(5)?,
-                        updated_at: DateTime::parse_from_rfc3339(&updated_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
+                        updated_at: parse_ts(&updated_str),
                     })
                 },
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// Ensures the synthetic root folder (`LocalItemId::ROOT == 1`) exists and is linked to
+    /// the account's canonical Google Drive `root` folder ID.
+    pub fn ensure_root_item(
+        &mut self,
+        account_id: &str,
+        root_remote_id: &str,
+    ) -> Result<LocalItemId> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO items (
+                local_id, account_id, remote_file_id, parent_remote_id, drive_id,
+                kind, mime_type, raw_name, trashed, created_local_only,
+                can_download, can_edit, can_rename, can_trash, can_add_children,
+                updated_at
+             ) VALUES (
+                1, ?1, ?2, NULL, NULL,
+                'folder', 'application/vnd.google-apps.folder', 'My Drive', 0, 0,
+                0, 1, 0, 0, 1,
+                ?3
+             )
+             ON CONFLICT(local_id) DO UPDATE SET
+                remote_file_id = excluded.remote_file_id,
+                updated_at = excluded.updated_at",
+            params![account_id, root_remote_id, now],
+        )?;
+        tx.commit()?;
+        Ok(LocalItemId::ROOT)
+    }
+
+    pub fn save_cursor(&mut self, cursor: &FeedCursor) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO cursors (feed_key, account_id, start_page_token, next_page_token, bootstrap_state, last_synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(feed_key) DO UPDATE SET
+               start_page_token = excluded.start_page_token,
+               next_page_token = excluded.next_page_token,
+               bootstrap_state = excluded.bootstrap_state,
+               last_synced_at = excluded.last_synced_at",
+            params![
+                cursor.feed_key,
+                cursor.account_id,
+                cursor.start_page_token,
+                cursor.next_page_token,
+                cursor.bootstrap_state,
+                cursor.last_synced_at.map(|t| t.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cursor(&self, feed_key: &str) -> Result<Option<FeedCursor>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT feed_key, account_id, start_page_token, next_page_token, bootstrap_state, last_synced_at
+                 FROM cursors WHERE feed_key = ?1",
+                params![feed_key],
+                |r| {
+                    let ts: Option<String> = r.get(5)?;
+                    Ok(FeedCursor {
+                        feed_key: r.get(0)?,
+                        account_id: r.get(1)?,
+                        start_page_token: r.get(2)?,
+                        next_page_token: r.get(3)?,
+                        bootstrap_state: r.get(4)?,
+                        last_synced_at: ts.as_deref().map(parse_ts),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Commits a batch of remote `DriveFile` observations in a single SQLite transaction.
+    /// Returns `(local_id, content_changed)` for each processed item.
+    pub fn upsert_remote_batch(
+        &mut self,
+        account_id: &str,
+        files: &[DriveFile],
+        cursor_update: Option<&FeedCursor>,
+    ) -> Result<Vec<(LocalItemId, bool)>> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut results = Vec::with_capacity(files.len());
+        for file in files {
+            let (local_id, content_changed) = upsert_remote_file_tx(&tx, account_id, file, &now)?;
+            results.push((local_id, content_changed));
+        }
+
+        if let Some(cursor) = cursor_update {
+            tx.execute(
+                "INSERT INTO cursors (feed_key, account_id, start_page_token, next_page_token, bootstrap_state, last_synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(feed_key) DO UPDATE SET
+                   start_page_token = excluded.start_page_token,
+                   next_page_token = excluded.next_page_token,
+                   bootstrap_state = excluded.bootstrap_state,
+                   last_synced_at = excluded.last_synced_at",
+                params![
+                    cursor.feed_key,
+                    cursor.account_id,
+                    cursor.start_page_token,
+                    cursor.next_page_token,
+                    cursor.bootstrap_state,
+                    cursor.last_synced_at.map(|t| t.to_rfc3339()),
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(results)
+    }
+
+    /// Applies an explicit remote removal (from a Changes `removed = true` event) atomically.
+    pub fn mark_remote_removed(
+        &mut self,
+        account_id: &str,
+        remote_file_id: &str,
+    ) -> Result<Option<LocalItemId>> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let local_id: Option<i64> = tx
+            .query_row(
+                "SELECT local_id FROM items WHERE account_id = ?1 AND remote_file_id = ?2",
+                params![account_id, remote_file_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = local_id {
+            if id != LocalItemId::ROOT.0 {
+                tx.execute(
+                    "UPDATE items SET trashed = 1, updated_at = ?2 WHERE local_id = ?1",
+                    params![id, now],
+                )?;
+                tx.execute("DELETE FROM dirents WHERE child_local_id = ?1", params![id])?;
+                tx.execute(
+                    "INSERT INTO local_changes (local_id, change_kind, payload, created_at)
+                     VALUES (?1, 'remote_removed', ?2, ?3)",
+                    params![
+                        id,
+                        json!({ "remote_file_id": remote_file_id }).to_string(),
+                        now
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(Some(LocalItemId(id)));
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Reconciles `dirents` for all items of `account_id` in one transaction.
+    /// Preserves previously assigned disambiguated names when `(parent, raw_name)` is unchanged.
+    pub fn reconcile_dirents(&mut self, account_id: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Drop dirents for trashed items or items whose parent changed.
+        tx.execute(
+            "DELETE FROM dirents
+             WHERE child_local_id IN (
+                 SELECT local_id FROM items WHERE account_id = ?1 AND trashed = 1
+             )",
+            params![account_id],
+        )?;
+
+        // Fetch all active non-root items whose parent exists locally.
+        let candidates: Vec<(i64, i64, String, String, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT c.local_id, p.local_id, c.kind, c.mime_type, c.raw_name, c.remote_file_id
+                 FROM items c
+                 JOIN items p
+                   ON p.account_id = c.account_id
+                  AND p.remote_file_id = c.parent_remote_id
+                 WHERE c.account_id = ?1
+                   AND c.local_id != 1
+                   AND c.trashed = 0
+                   AND p.trashed = 0
+                 ORDER BY c.local_id ASC",
+            )?;
+            let rows = stmt.query_map(params![account_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        for (child_id, parent_id, kind, mime_type, raw_name, remote_id) in candidates {
+            let desired_base = desired_display_name(&kind, &mime_type, &raw_name);
+
+            let existing: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT parent_local_id, display_name FROM dirents WHERE child_local_id = ?1",
+                    params![child_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            if let Some((cur_parent, cur_name)) = existing {
+                if cur_parent == parent_id
+                    && (cur_name == desired_base
+                        || cur_name
+                            == disambiguated_name(&desired_base, remote_id.as_deref(), child_id))
+                {
+                    // Keep stable display name!
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM dirents WHERE child_local_id = ?1",
+                    params![child_id],
+                )?;
+            }
+
+            let chosen = choose_unique_dirent_name(
+                &tx,
+                parent_id,
+                &desired_base,
+                remote_id.as_deref(),
+                child_id,
+            )?;
+            tx.execute(
+                "INSERT INTO dirents (parent_local_id, display_name, child_local_id)
+                 VALUES (?1, ?2, ?3)",
+                params![parent_id, chosen, child_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_item(&self, local_id: LocalItemId) -> Result<Option<ItemRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT local_id, account_id, remote_file_id, parent_remote_id, drive_id,
+                        kind, mime_type, raw_name, size, md5_checksum, sha256_checksum,
+                        head_revision_id, remote_version, web_view_link,
+                        trashed, created_local_only,
+                        can_download, can_edit, can_rename, can_trash, can_add_children,
+                        modified_time
+                 FROM items WHERE local_id = ?1",
+                params![local_id.0],
+                row_to_item,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_item_by_remote(
+        &self,
+        account_id: &str,
+        remote_file_id: &str,
+    ) -> Result<Option<ItemRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT local_id, account_id, remote_file_id, parent_remote_id, drive_id,
+                        kind, mime_type, raw_name, size, md5_checksum, sha256_checksum,
+                        head_revision_id, remote_version, web_view_link,
+                        trashed, created_local_only,
+                        can_download, can_edit, can_rename, can_trash, can_add_children,
+                        modified_time
+                 FROM items WHERE account_id = ?1 AND remote_file_id = ?2",
+                params![account_id, remote_file_id],
+                row_to_item,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn lookup_child(
+        &self,
+        parent_id: LocalItemId,
+        display_name: &str,
+    ) -> Result<Option<DirentRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT d.parent_local_id, d.display_name,
+                        i.local_id, i.account_id, i.remote_file_id, i.parent_remote_id, i.drive_id,
+                        i.kind, i.mime_type, i.raw_name, i.size, i.md5_checksum, i.sha256_checksum,
+                        i.head_revision_id, i.remote_version, i.web_view_link,
+                        i.trashed, i.created_local_only,
+                        i.can_download, i.can_edit, i.can_rename, i.can_trash, i.can_add_children,
+                        i.modified_time
+                 FROM dirents d
+                 JOIN items i ON i.local_id = d.child_local_id
+                 WHERE d.parent_local_id = ?1 AND d.display_name = ?2 AND i.trashed = 0",
+                params![parent_id.0, display_name],
+                row_to_dirent,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_dirents(&self, parent_id: LocalItemId) -> Result<Vec<DirentRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.parent_local_id, d.display_name,
+                    i.local_id, i.account_id, i.remote_file_id, i.parent_remote_id, i.drive_id,
+                    i.kind, i.mime_type, i.raw_name, i.size, i.md5_checksum, i.sha256_checksum,
+                    i.head_revision_id, i.remote_version, i.web_view_link,
+                    i.trashed, i.created_local_only,
+                    i.can_download, i.can_edit, i.can_rename, i.can_trash, i.can_add_children,
+                    i.modified_time
+             FROM dirents d
+             JOIN items i ON i.local_id = d.child_local_id
+             WHERE d.parent_local_id = ?1 AND i.trashed = 0
+             ORDER BY d.display_name ASC",
+        )?;
+        let rows = stmt.query_map(params![parent_id.0], row_to_dirent)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Resolves a slash-delimited virtual path (e.g. `/Docs/report.pdf` or `Docs/report.pdf`).
+    pub fn resolve_path(&self, path: &str) -> Result<Option<ItemRecord>> {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return self.get_item(LocalItemId::ROOT);
+        }
+        let mut current = LocalItemId::ROOT;
+        for segment in trimmed.split('/').filter(|s| !s.is_empty()) {
+            let Some(child) = self.lookup_child(current, segment)? else {
+                return Ok(None);
+            };
+            current = child.item.local_id;
+        }
+        self.get_item(current)
+    }
+
+    pub fn find_cached_blob(
+        &self,
+        local_id: LocalItemId,
+        version: &ContentVersion,
+    ) -> Result<Option<BlobRow>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT blob_id, local_id, content_rev, content_checksum, rel_path, size, sha256, state, last_accessed
+                 FROM blobs
+                 WHERE local_id = ?1
+                   AND state IN ('cached', 'pinned')
+                   AND (
+                       (?2 IS NOT NULL AND content_rev = ?2)
+                       OR (?2 IS NULL AND ?3 IS NOT NULL AND content_checksum = ?3)
+                       OR (?2 IS NULL AND ?3 IS NULL)
+                   )
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+                params![local_id.0, version.head_revision_id, version.checksum],
+                row_to_blob,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn has_hydrated_blob(&self, local_id: LocalItemId) -> Result<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM blobs WHERE local_id = ?1 AND state IN ('cached', 'pinned') LIMIT 1",
+                params![local_id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    pub fn touch_blob(&mut self, blob_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE blobs SET last_accessed = ?2 WHERE blob_id = ?1",
+            params![blob_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_blob(&mut self, blob: &BlobRow) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO blobs (blob_id, local_id, content_rev, content_checksum, rel_path, size, sha256, state, last_accessed, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                blob.blob_id,
+                blob.local_id.map(|id| id.0),
+                blob.content_rev,
+                blob.content_checksum,
+                blob.rel_path,
+                blob.size as i64,
+                blob.sha256,
+                blob.state,
+                blob.last_accessed.to_rfc3339(),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_evictable_blobs_lru(&self) -> Result<Vec<BlobRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT blob_id, local_id, content_rev, content_checksum, rel_path, size, sha256, state, last_accessed
+             FROM blobs
+             WHERE state = 'cached'
+             ORDER BY last_accessed ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_blob)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_blob_row(&mut self, blob_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM blobs WHERE blob_id = ?1", params![blob_id])?;
+        Ok(())
+    }
+
+    pub fn total_cached_bytes(&self) -> Result<u64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE state = 'cached'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    pub fn enumerate_local_changes(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<LocalChangeEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, local_id, change_kind, payload, created_at
+             FROM local_changes
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after_seq, limit as i64], |r| {
+            let payload_str: String = r.get(3)?;
+            let created_str: String = r.get(4)?;
+            Ok(LocalChangeEvent {
+                seq: r.get(0)?,
+                local_id: LocalItemId(r.get(1)?),
+                change_kind: r.get(2)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+                created_at: parse_ts(&created_str),
+            })
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
     }
 
     pub fn stats(&self) -> Result<ReplicaStats> {
@@ -167,9 +769,350 @@ impl ReplicaDb {
         let accounts: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+        let items: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM items WHERE trashed = 0", [], |r| {
+                    r.get(0)
+                })?;
+        let dirents: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM dirents", [], |r| r.get(0))?;
+        let blobs: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
+        let cached_bytes = self.total_cached_bytes()?;
+        let latest_change_seq: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM local_changes", [], |r| {
+                    r.get(0)
+                })?;
         Ok(ReplicaStats {
             schema_version,
             accounts,
+            items,
+            dirents,
+            blobs,
+            cached_bytes,
+            latest_change_seq,
         })
     }
+}
+
+fn upsert_remote_file_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    file: &DriveFile,
+    now: &str,
+) -> Result<(LocalItemId, bool)> {
+    let existing: Option<(i64, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT local_id, head_revision_id, sha256_checksum
+             FROM items WHERE account_id = ?1 AND remote_file_id = ?2",
+            params![account_id, file.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let parent_remote_id = file.parents.first().cloned();
+    let kind = ItemKind::from_mime(&file.mime_type);
+    let caps = file
+        .capabilities
+        .as_ref()
+        .map(Capabilities::from)
+        .unwrap_or_default();
+
+    let (local_id, content_changed) = if let Some((id, prev_rev, prev_sha)) = existing {
+        let changed = prev_rev != file.head_revision_id || prev_sha != file.sha256_checksum;
+        tx.execute(
+            "UPDATE items SET
+                parent_remote_id = ?2,
+                drive_id = ?3,
+                kind = ?4,
+                mime_type = ?5,
+                raw_name = ?6,
+                size = ?7,
+                md5_checksum = ?8,
+                sha256_checksum = ?9,
+                head_revision_id = ?10,
+                remote_version = ?11,
+                web_view_link = ?12,
+                trashed = ?13,
+                can_download = ?14,
+                can_edit = ?15,
+                can_rename = ?16,
+                can_trash = ?17,
+                can_add_children = ?18,
+                modified_time = ?19,
+                updated_at = ?20
+             WHERE local_id = ?1",
+            params![
+                id,
+                parent_remote_id,
+                file.drive_id,
+                kind.as_str(),
+                file.mime_type,
+                file.name,
+                file.parsed_size().map(|s| s as i64),
+                file.md5_checksum,
+                file.sha256_checksum,
+                file.head_revision_id,
+                file.parsed_version(),
+                file.web_view_link,
+                i32::from(file.trashed),
+                i32::from(caps.can_download),
+                i32::from(caps.can_edit),
+                i32::from(caps.can_rename),
+                i32::from(caps.can_trash),
+                i32::from(caps.can_add_children),
+                file.modified_time.map(|t| t.to_rfc3339()),
+                now,
+            ],
+        )?;
+        (LocalItemId(id), changed)
+    } else {
+        tx.execute(
+            "INSERT INTO items (
+                account_id, remote_file_id, parent_remote_id, drive_id,
+                kind, mime_type, raw_name, size, md5_checksum, sha256_checksum,
+                head_revision_id, remote_version, web_view_link,
+                trashed, created_local_only,
+                can_download, can_edit, can_rename, can_trash, can_add_children,
+                modified_time, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13,
+                ?14, 0,
+                ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21
+             )",
+            params![
+                account_id,
+                file.id,
+                parent_remote_id,
+                file.drive_id,
+                kind.as_str(),
+                file.mime_type,
+                file.name,
+                file.parsed_size().map(|s| s as i64),
+                file.md5_checksum,
+                file.sha256_checksum,
+                file.head_revision_id,
+                file.parsed_version(),
+                file.web_view_link,
+                i32::from(file.trashed),
+                i32::from(caps.can_download),
+                i32::from(caps.can_edit),
+                i32::from(caps.can_rename),
+                i32::from(caps.can_trash),
+                i32::from(caps.can_add_children),
+                file.modified_time.map(|t| t.to_rfc3339()),
+                now,
+            ],
+        )?;
+        (LocalItemId(tx.last_insert_rowid()), true)
+    };
+
+    tx.execute(
+        "INSERT INTO local_changes (local_id, change_kind, payload, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            local_id.0,
+            if file.trashed {
+                "remote_trashed"
+            } else {
+                "remote_upsert"
+            },
+            json!({
+                "remote_file_id": file.id,
+                "trashed": file.trashed,
+                "content_changed": content_changed,
+            })
+            .to_string(),
+            now
+        ],
+    )?;
+
+    Ok((local_id, content_changed))
+}
+
+pub fn google_doc_extension(mime_type: &str) -> &'static str {
+    match mime_type {
+        "application/vnd.google-apps.document" => ".gdoc",
+        "application/vnd.google-apps.spreadsheet" => ".gsheet",
+        "application/vnd.google-apps.presentation" => ".gslides",
+        "application/vnd.google-apps.drawing" => ".gdraw",
+        "application/vnd.google-apps.form" => ".gform",
+        _ => ".gdrive",
+    }
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\0')
+        .map(|c| if c == '/' { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "_unnamed".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn desired_display_name(kind: &str, mime_type: &str, raw_name: &str) -> String {
+    let base = sanitize_filename(raw_name);
+    if kind == "google_doc" {
+        let ext = google_doc_extension(mime_type);
+        if base.ends_with(ext) {
+            base
+        } else {
+            format!("{base}{ext}")
+        }
+    } else {
+        base
+    }
+}
+
+fn disambiguated_name(base: &str, remote_id: Option<&str>, local_id: i64) -> String {
+    let tag: String = remote_id
+        .map(|id| id.chars().take(6).collect())
+        .filter(|s: &String| !s.is_empty())
+        .unwrap_or_else(|| format!("id{local_id}"));
+    if let Some((stem, ext)) = base.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        return format!("{stem} ({tag}).{ext}");
+    }
+    format!("{base} ({tag})")
+}
+
+fn choose_unique_dirent_name(
+    tx: &rusqlite::Transaction<'_>,
+    parent_id: i64,
+    desired_base: &str,
+    remote_id: Option<&str>,
+    child_id: i64,
+) -> Result<String> {
+    let taken = |name: &str| -> Result<bool> {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT child_local_id FROM dirents WHERE parent_local_id = ?1 AND display_name = ?2",
+                params![parent_id, name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    };
+
+    if !taken(desired_base)? {
+        return Ok(desired_base.to_string());
+    }
+    let candidate = disambiguated_name(desired_base, remote_id, child_id);
+    if !taken(&candidate)? {
+        return Ok(candidate);
+    }
+    Ok(format!("{candidate}-{child_id}"))
+}
+
+fn parse_ts(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
+    let kind_str: String = r.get(5)?;
+    let size: Option<i64> = r.get(8)?;
+    let modified_str: Option<String> = r.get(21)?;
+    Ok(ItemRecord {
+        local_id: LocalItemId(r.get(0)?),
+        account_id: r.get(1)?,
+        remote_file_id: r.get(2)?,
+        parent_remote_id: r.get(3)?,
+        drive_id: r.get(4)?,
+        kind: match kind_str.as_str() {
+            "folder" => ItemKind::Folder,
+            "google_doc" => ItemKind::GoogleDoc,
+            "shortcut" => ItemKind::Shortcut,
+            _ => ItemKind::File,
+        },
+        mime_type: r.get(6)?,
+        raw_name: r.get(7)?,
+        size: size.map(|s| s as u64),
+        md5_checksum: r.get(9)?,
+        sha256_checksum: r.get(10)?,
+        head_revision_id: r.get(11)?,
+        remote_version: r.get(12)?,
+        web_view_link: r.get(13)?,
+        trashed: r.get::<_, i32>(14)? != 0,
+        created_local_only: r.get::<_, i32>(15)? != 0,
+        capabilities: Capabilities {
+            can_download: r.get::<_, i32>(16)? != 0,
+            can_edit: r.get::<_, i32>(17)? != 0,
+            can_rename: r.get::<_, i32>(18)? != 0,
+            can_trash: r.get::<_, i32>(19)? != 0,
+            can_add_children: r.get::<_, i32>(20)? != 0,
+        },
+        modified_time: modified_str.as_deref().map(parse_ts),
+    })
+}
+
+fn row_to_dirent(r: &rusqlite::Row<'_>) -> rusqlite::Result<DirentRecord> {
+    let kind_str: String = r.get(7)?;
+    let size: Option<i64> = r.get(10)?;
+    let modified_str: Option<String> = r.get(23)?;
+    Ok(DirentRecord {
+        parent_local_id: LocalItemId(r.get(0)?),
+        display_name: r.get(1)?,
+        item: ItemRecord {
+            local_id: LocalItemId(r.get(2)?),
+            account_id: r.get(3)?,
+            remote_file_id: r.get(4)?,
+            parent_remote_id: r.get(5)?,
+            drive_id: r.get(6)?,
+            kind: match kind_str.as_str() {
+                "folder" => ItemKind::Folder,
+                "google_doc" => ItemKind::GoogleDoc,
+                "shortcut" => ItemKind::Shortcut,
+                _ => ItemKind::File,
+            },
+            mime_type: r.get(8)?,
+            raw_name: r.get(9)?,
+            size: size.map(|s| s as u64),
+            md5_checksum: r.get(11)?,
+            sha256_checksum: r.get(12)?,
+            head_revision_id: r.get(13)?,
+            remote_version: r.get(14)?,
+            web_view_link: r.get(15)?,
+            trashed: r.get::<_, i32>(16)? != 0,
+            created_local_only: r.get::<_, i32>(17)? != 0,
+            capabilities: Capabilities {
+                can_download: r.get::<_, i32>(18)? != 0,
+                can_edit: r.get::<_, i32>(19)? != 0,
+                can_rename: r.get::<_, i32>(20)? != 0,
+                can_trash: r.get::<_, i32>(21)? != 0,
+                can_add_children: r.get::<_, i32>(22)? != 0,
+            },
+            modified_time: modified_str.as_deref().map(parse_ts),
+        },
+    })
+}
+
+fn row_to_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlobRow> {
+    let local_id: Option<i64> = r.get(1)?;
+    let size: i64 = r.get(5)?;
+    let last_accessed_str: String = r.get(8)?;
+    Ok(BlobRow {
+        blob_id: r.get(0)?,
+        local_id: local_id.map(LocalItemId),
+        content_rev: r.get(2)?,
+        content_checksum: r.get(3)?,
+        rel_path: r.get(4)?,
+        size: size.max(0) as u64,
+        sha256: r.get(6)?,
+        state: r.get(7)?,
+        last_accessed: parse_ts(&last_accessed_str),
+    })
 }

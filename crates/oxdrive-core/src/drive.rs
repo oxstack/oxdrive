@@ -289,6 +289,10 @@ pub trait DriveApi: Send + Sync {
     async fn list_files(&self, params: &ListFilesParams) -> Result<FileListResponse>;
     async fn get_file(&self, file_id: &str) -> Result<FileWithEtag>;
     async fn download_file(&self, file_id: &str) -> Result<Bytes>;
+    async fn download_stream(
+        &self,
+        file_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>>;
     async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse>;
     async fn generate_ids(&self, count: u32) -> Result<GeneratedIdsResponse>;
     async fn list_shared_drives(&self, page_token: Option<&str>) -> Result<DriveListResponse>;
@@ -436,6 +440,50 @@ impl DriveClient {
             });
         }
         Ok(resp.bytes().await?)
+    }
+
+    pub async fn download_stream(
+        &self,
+        file_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>> {
+        let mut url = Url::parse(&format!("{}/files/{file_id}", self.api_base))?;
+        url.query_pairs_mut()
+            .append_pair("alt", "media")
+            .append_pair("supportsAllDrives", "true");
+
+        let mut resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::DriveApi {
+                status: status.as_u16(),
+                message: body,
+            });
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(CoreError::Http(e))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(rx)
     }
 
     pub async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse> {
@@ -707,6 +755,13 @@ impl DriveApi for DriveClient {
 
     async fn download_file(&self, file_id: &str) -> Result<Bytes> {
         self.download_file(file_id).await
+    }
+
+    async fn download_stream(
+        &self,
+        file_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Bytes>>> {
+        self.download_stream(file_id).await
     }
 
     async fn list_revisions(&self, file_id: &str) -> Result<RevisionListResponse> {

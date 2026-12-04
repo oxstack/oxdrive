@@ -99,7 +99,7 @@ async fn smoke_probe_against_wiremock_http_client() {
     assert_eq!(report.shared_drives_discovered, 1);
     assert_eq!(report.my_drive_sample_count, 1);
     assert_eq!(report.shared_with_me_sample_count, 1);
-    assert_eq!(report.db_schema_version, 1);
+    assert_eq!(report.db_schema_version, 2);
     assert_eq!(report.db_accounts, 1);
 
     let acct = db.get_account("default").unwrap().unwrap();
@@ -145,7 +145,7 @@ async fn fake_drive_supports_change_feed_fault_injection_and_no_cas_revision_rec
     fake.set_faults(FaultConfig {
         enforce_if_match: false,
         fail_next_downloads: 1,
-        fail_next_changes: 0,
+        ..Default::default()
     });
     assert!(fake.download_file(&seeded.id).await.is_err());
     assert_eq!(
