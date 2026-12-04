@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::drive::DriveFile;
 use crate::error::Result;
 use crate::model::{
-    Capabilities, ContentVersion, ItemKind, ItemRecord, LocalChangeEvent, LocalItemId,
+    Capabilities, ContentVersion, ItemKind, ItemRecord, LocalChangeEvent, LocalItemId, PinPolicy,
 };
 
 /// Phase 0 migration: `accounts` table. Never edited once shipped.
@@ -105,6 +105,17 @@ CREATE TABLE IF NOT EXISTS local_changes (
 );
 "#;
 
+/// Phase 2 migration: selective sync `pin_rules` table.
+const MIGRATION_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS pin_rules (
+    local_id INTEGER PRIMARY KEY REFERENCES items(local_id) ON DELETE CASCADE,
+    policy TEXT NOT NULL,
+    recursive INTEGER NOT NULL DEFAULT 1,
+    follow_shortcuts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRow {
     pub account_id: String,
@@ -147,6 +158,25 @@ pub struct BlobRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct PinRuleRow {
+    pub local_id: LocalItemId,
+    pub path: String,
+    pub policy: PinPolicy,
+    pub recursive: bool,
+    pub follow_shortcuts: bool,
+    pub updated_at: DateTime<Utc>,
+    pub progress: PinProgress,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinProgress {
+    pub total_files: u64,
+    pub hydrated_files: u64,
+    pub total_bytes: u64,
+    pub hydrated_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct ReplicaStats {
     pub schema_version: i64,
     pub accounts: i64,
@@ -154,6 +184,8 @@ pub struct ReplicaStats {
     pub dirents: i64,
     pub blobs: i64,
     pub cached_bytes: u64,
+    pub pinned_bytes: u64,
+    pub pin_rules: i64,
     pub latest_change_seq: i64,
 }
 
@@ -197,7 +229,7 @@ impl ReplicaDb {
             );",
         )?;
 
-        let migrations: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2)];
+        let migrations: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
         for &(version, sql) in migrations {
             let applied: Option<i64> = self
                 .conn
@@ -748,6 +780,347 @@ impl ReplicaDb {
         Ok(total.max(0) as u64)
     }
 
+    pub fn total_pinned_bytes(&self) -> Result<u64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE state = 'pinned'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    /// Reconstructs the virtual path (e.g. `/Docs/report.pdf`) for a local item via `dirents`.
+    pub fn item_virtual_path(&self, local_id: LocalItemId) -> Result<String> {
+        if local_id == LocalItemId::ROOT {
+            return Ok("/".to_string());
+        }
+        let mut segments = Vec::new();
+        let mut cur = local_id.0;
+        for _ in 0..128 {
+            if cur == LocalItemId::ROOT.0 {
+                break;
+            }
+            let row: Option<(i64, String)> = self
+                .conn
+                .query_row(
+                    "SELECT parent_local_id, display_name FROM dirents WHERE child_local_id = ?1",
+                    params![cur],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((parent_id, name)) => {
+                    segments.push(name);
+                    cur = parent_id;
+                }
+                None => break,
+            }
+        }
+        segments.reverse();
+        Ok(format!("/{}", segments.join("/")))
+    }
+
+    /// Computes effective `PinPolicy` for `local_id` by checking its explicit rule first,
+    /// then walking ancestors in `dirents` for the nearest `recursive = 1` rule.
+    pub fn effective_policy(&self, local_id: LocalItemId) -> Result<PinPolicy> {
+        if let Some((policy, _)) = self.explicit_pin_rule(local_id)? {
+            return Ok(policy);
+        }
+        let mut cur = local_id.0;
+        for _ in 0..128 {
+            if cur == LocalItemId::ROOT.0 {
+                break;
+            }
+            let parent: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT parent_local_id FROM dirents WHERE child_local_id = ?1",
+                    params![cur],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(parent_id) = parent else {
+                break;
+            };
+            if let Some((policy, recursive)) = self.explicit_pin_rule(LocalItemId(parent_id))?
+                && recursive
+            {
+                return Ok(policy);
+            }
+            cur = parent_id;
+        }
+        Ok(PinPolicy::OnlineOnly)
+    }
+
+    fn explicit_pin_rule(&self, local_id: LocalItemId) -> Result<Option<(PinPolicy, bool)>> {
+        let row: Option<(String, i32)> = self
+            .conn
+            .query_row(
+                "SELECT policy, recursive FROM pin_rules WHERE local_id = ?1",
+                params![local_id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(p, rec)| (parse_pin_policy(&p), rec != 0)))
+    }
+
+    /// Sets or updates an explicit `pin_rules` row, reconciles blob pin states across the
+    /// affected subtree, and logs a durable `policy_changed` event in `local_changes`.
+    pub fn set_pin_rule(
+        &mut self,
+        local_id: LocalItemId,
+        policy: PinPolicy,
+        recursive: bool,
+        follow_shortcuts: bool,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let seq = {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO pin_rules (local_id, policy, recursive, follow_shortcuts, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(local_id) DO UPDATE SET
+                   policy = excluded.policy,
+                   recursive = excluded.recursive,
+                   follow_shortcuts = excluded.follow_shortcuts,
+                   updated_at = excluded.updated_at",
+                params![
+                    local_id.0,
+                    policy.as_str(),
+                    i32::from(recursive),
+                    i32::from(follow_shortcuts),
+                    now
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO local_changes (local_id, change_kind, payload, created_at)
+                 VALUES (?1, 'policy_changed', ?2, ?3)",
+                params![
+                    local_id.0,
+                    json!({
+                        "policy": policy.as_str(),
+                        "recursive": recursive,
+                    })
+                    .to_string(),
+                    now
+                ],
+            )?;
+            let seq = tx.last_insert_rowid();
+            tx.commit()?;
+            seq
+        };
+
+        self.reconcile_subtree_blob_states(local_id)?;
+        Ok(seq)
+    }
+
+    /// Removes an explicit `pin_rules` row (falling back to inherited parent rule or `OnlineOnly`),
+    /// reconciles blob pin states respecting overlapping parent/child rules, and logs a durable
+    /// `policy_changed` event.
+    pub fn clear_pin_rule(&mut self, local_id: LocalItemId) -> Result<(PinPolicy, i64)> {
+        {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM pin_rules WHERE local_id = ?1",
+                params![local_id.0],
+            )?;
+            tx.commit()?;
+        }
+
+        let effective = self.effective_policy(local_id)?;
+        let seq = self.record_local_change(
+            local_id,
+            "policy_changed",
+            json!({
+                "policy": effective.as_str(),
+                "cleared": true,
+            }),
+        )?;
+        self.reconcile_subtree_blob_states(local_id)?;
+        Ok((effective, seq))
+    }
+
+    /// Reconciles `blobs.state` (`pinned` <-> `cached`) for `root_id` and all its descendants
+    /// according to their effective `PinPolicy`.
+    pub fn reconcile_subtree_blob_states(&mut self, root_id: LocalItemId) -> Result<()> {
+        let descendants = self.collect_subtree_ids(root_id, true)?;
+        let mut updates = Vec::with_capacity(descendants.len());
+        for id in descendants {
+            let eff = self.effective_policy(id)?;
+            updates.push((id, eff));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, eff) in updates {
+            if eff == PinPolicy::Pinned {
+                tx.execute(
+                    "UPDATE blobs SET state = 'pinned' WHERE local_id = ?1 AND state = 'cached'",
+                    params![id.0],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE blobs SET state = 'cached' WHERE local_id = ?1 AND state = 'pinned'",
+                    params![id.0],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns all active explicit pin rules along with their virtual path and hydration progress.
+    pub fn list_pin_rules(&self) -> Result<Vec<PinRuleRow>> {
+        let rows: Vec<(i64, String, i32, i32, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT local_id, policy, recursive, follow_shortcuts, updated_at
+                 FROM pin_rules
+                 ORDER BY updated_at ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            let mut out = Vec::new();
+            for r in mapped {
+                out.push(r?);
+            }
+            out
+        };
+
+        let mut result = Vec::with_capacity(rows.len());
+        for (id, policy_str, rec, follow, updated_str) in rows {
+            let local_id = LocalItemId(id);
+            let recursive = rec != 0;
+            let progress = self.pin_progress(local_id, recursive)?;
+            let path = self.item_virtual_path(local_id)?;
+            result.push(PinRuleRow {
+                local_id,
+                path,
+                policy: parse_pin_policy(&policy_str),
+                recursive,
+                follow_shortcuts: follow != 0,
+                updated_at: parse_ts(&updated_str),
+                progress,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Computes hydration progress across `root_id` (and descendants if `recursive`).
+    pub fn pin_progress(&self, root_id: LocalItemId, recursive: bool) -> Result<PinProgress> {
+        let ids = self.collect_subtree_ids(root_id, recursive)?;
+        let mut progress = PinProgress::default();
+        for id in ids {
+            let Some(item) = self.get_item(id)? else {
+                continue;
+            };
+            if item.trashed || item.kind != ItemKind::File || !item.capabilities.can_download {
+                continue;
+            }
+            if self.effective_policy(id)? != PinPolicy::Pinned {
+                continue;
+            }
+            let size = item.size.unwrap_or(0);
+            progress.total_files += 1;
+            progress.total_bytes += size;
+            if self
+                .find_cached_blob(id, &item.content_version())?
+                .is_some()
+            {
+                progress.hydrated_files += 1;
+                progress.hydrated_bytes += size;
+            }
+        }
+        Ok(progress)
+    }
+
+    /// Lists downloadable `File` items whose effective policy is `Pinned` and whose current
+    /// `ContentVersion` is not yet hydrated on disk.
+    pub fn list_pinned_unhydrated_files(&self, limit: usize) -> Result<Vec<ItemRecord>> {
+        let pinned_roots: Vec<(i64, i32)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT local_id, recursive FROM pin_rules WHERE policy = 'pinned'")?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut out = Vec::new();
+            for r in mapped {
+                out.push(r?);
+            }
+            out
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for (root_id, rec) in pinned_roots {
+            let ids = self.collect_subtree_ids(LocalItemId(root_id), rec != 0)?;
+            for id in ids {
+                if pending.len() >= limit {
+                    return Ok(pending);
+                }
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(item) = self.get_item(id)? else {
+                    continue;
+                };
+                if item.trashed || item.kind != ItemKind::File || !item.capabilities.can_download {
+                    continue;
+                }
+                if self.effective_policy(id)? != PinPolicy::Pinned {
+                    continue;
+                }
+                if self
+                    .find_cached_blob(id, &item.content_version())?
+                    .is_none()
+                {
+                    pending.push(item);
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    fn collect_subtree_ids(
+        &self,
+        root_id: LocalItemId,
+        recursive: bool,
+    ) -> Result<Vec<LocalItemId>> {
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        queue.push_back(root_id);
+        visited.insert(root_id);
+
+        while let Some(cur) = queue.pop_front() {
+            out.push(cur);
+            if !recursive && cur == root_id {
+                continue;
+            }
+            let children: Vec<i64> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT child_local_id FROM dirents WHERE parent_local_id = ?1")?;
+                let rows = stmt.query_map(params![cur.0], |r| r.get(0))?;
+                let mut c = Vec::new();
+                for r in rows {
+                    c.push(r?);
+                }
+                c
+            };
+            for cid in children {
+                let child_id = LocalItemId(cid);
+                if visited.insert(child_id) {
+                    queue.push_back(child_id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn enumerate_local_changes(
         &self,
         after_seq: i64,
@@ -799,6 +1172,10 @@ impl ReplicaDb {
             .conn
             .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
         let cached_bytes = self.total_cached_bytes()?;
+        let pinned_bytes = self.total_pinned_bytes()?;
+        let pin_rules: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM pin_rules", [], |r| r.get(0))?;
         let latest_change_seq: i64 =
             self.conn
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM local_changes", [], |r| {
@@ -811,6 +1188,8 @@ impl ReplicaDb {
             dirents,
             blobs,
             cached_bytes,
+            pinned_bytes,
+            pin_rules,
             latest_change_seq,
         })
     }
@@ -1035,6 +1414,14 @@ fn choose_unique_dirent_name(
         return Ok(candidate);
     }
     Ok(format!("{candidate}-{child_id}"))
+}
+
+fn parse_pin_policy(raw: &str) -> PinPolicy {
+    match raw {
+        "pinned" => PinPolicy::Pinned,
+        "excluded" => PinPolicy::Excluded,
+        _ => PinPolicy::OnlineOnly,
+    }
 }
 
 fn parse_ts(raw: &str) -> DateTime<Utc> {

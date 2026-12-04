@@ -106,6 +106,12 @@ pub struct Config {
     pub mount_path: PathBuf,
     #[serde(default = "default_cache_limit_bytes")]
     pub cache_limit_bytes: u64,
+    #[serde(default = "default_min_free_disk_bytes")]
+    pub min_free_disk_bytes: u64,
+    #[serde(default = "default_max_concurrent_downloads")]
+    pub max_concurrent_downloads: usize,
+    #[serde(default)]
+    pub bandwidth_limit_bytes_per_sec: Option<u64>,
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
     #[serde(default)]
@@ -122,6 +128,14 @@ fn default_cache_limit_bytes() -> u64 {
     10 * 1024 * 1024 * 1024 // 10 GiB default LRU cache cap
 }
 
+fn default_min_free_disk_bytes() -> u64 {
+    512 * 1024 * 1024 // 512 MiB free-space reserve (ENOSPC guard)
+}
+
+fn default_max_concurrent_downloads() -> usize {
+    4
+}
+
 fn default_poll_interval_secs() -> u64 {
     45
 }
@@ -131,6 +145,9 @@ impl Default for Config {
         Self {
             mount_path: default_mount_path(),
             cache_limit_bytes: default_cache_limit_bytes(),
+            min_free_disk_bytes: default_min_free_disk_bytes(),
+            max_concurrent_downloads: default_max_concurrent_downloads(),
+            bandwidth_limit_bytes_per_sec: None,
             poll_interval_secs: default_poll_interval_secs(),
             oauth: None,
         }

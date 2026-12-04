@@ -2,19 +2,29 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::db::{BlobRow, ReplicaDb};
 use crate::drive::DriveApi;
 use crate::error::{CoreError, Result};
-use crate::model::{ContentVersion, ItemKind, ItemRecord, LocalItemId};
+use crate::model::{ContentVersion, ItemKind, ItemRecord, LocalItemId, PinPolicy};
 use crate::protocol::ContentLease;
+
+/// Ephemeral download progress update emitted by `HydrationCache` (never stored in SQLite).
+#[derive(Debug, Clone)]
+pub struct TransferProgressEvent {
+    pub item_id: LocalItemId,
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
 
 /// Tracks active `ContentLease` refcounts so LRU eviction never deletes an in-use blob.
 #[derive(Debug, Default)]
@@ -193,13 +203,18 @@ impl ProgressiveReadHandle {
 type InFlightKey = (LocalItemId, ContentVersion);
 
 /// Progressive whole-file hydration cache with single-flight coalescing, `ContentLease`
-/// pinning, SHA-256 verification, and bounded LRU eviction.
+/// pinning, SHA-256 verification, disk-pressure (`ENOSPC`) checks, optional bandwidth
+/// throttling, and bounded LRU eviction.
 pub struct HydrationCache {
     drive: Arc<dyn DriveApi>,
     db: Arc<Mutex<ReplicaDb>>,
     blobs_dir: PathBuf,
     staging_dir: PathBuf,
     cache_limit_bytes: u64,
+    min_free_disk_bytes: u64,
+    bandwidth_limit_bps: Option<u64>,
+    progress_tx: broadcast::Sender<TransferProgressEvent>,
+    active_downloads: Arc<AtomicU64>,
     leases: Arc<LeaseRegistry>,
     in_flight: Arc<Mutex<HashMap<InFlightKey, Arc<InFlightDownload>>>>,
 }
@@ -212,17 +227,65 @@ impl HydrationCache {
         staging_dir: PathBuf,
         cache_limit_bytes: u64,
     ) -> Result<Self> {
+        Self::with_limits(
+            drive,
+            db,
+            blobs_dir,
+            staging_dir,
+            cache_limit_bytes,
+            0,
+            None,
+        )
+    }
+
+    pub fn with_limits(
+        drive: Arc<dyn DriveApi>,
+        db: Arc<Mutex<ReplicaDb>>,
+        blobs_dir: PathBuf,
+        staging_dir: PathBuf,
+        cache_limit_bytes: u64,
+        min_free_disk_bytes: u64,
+        bandwidth_limit_bps: Option<u64>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&blobs_dir)?;
         std::fs::create_dir_all(&staging_dir)?;
+        let (progress_tx, _) = broadcast::channel(256);
         Ok(Self {
             drive,
             db,
             blobs_dir,
             staging_dir,
             cache_limit_bytes,
+            min_free_disk_bytes,
+            bandwidth_limit_bps,
+            progress_tx,
+            active_downloads: Arc::new(AtomicU64::new(0)),
             leases: Arc::new(LeaseRegistry::default()),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn subscribe_progress(&self) -> broadcast::Receiver<TransferProgressEvent> {
+        self.progress_tx.subscribe()
+    }
+
+    pub fn active_downloads(&self) -> u64 {
+        self.active_downloads.load(Ordering::Relaxed)
+    }
+
+    pub fn check_disk_space(&self, needed_bytes: u64) -> Result<()> {
+        if self.min_free_disk_bytes == 0 {
+            return Ok(());
+        }
+        if let Some(avail) = available_disk_bytes(&self.staging_dir) {
+            let required = self.min_free_disk_bytes.saturating_add(needed_bytes);
+            if avail < required {
+                return Err(CoreError::NoSpace(format!(
+                    "available disk space ({avail} bytes) below reserve + file size ({required} bytes)"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn leases(&self) -> &Arc<LeaseRegistry> {
@@ -277,6 +340,14 @@ impl HydrationCache {
             CoreError::NotFound(format!("item {} has no remote id", item.local_id))
         })?;
 
+        // 1.5 Disk-pressure (ENOSPC) check before allocating staging bytes.
+        let needed = item.size.unwrap_or(0);
+        if self.check_disk_space(needed).is_err() {
+            // Try reclaiming evictable LRU cache first before rejecting with NoSpace.
+            let _ = self.evict_lru_if_needed();
+            self.check_disk_space(needed)?;
+        }
+
         // 2. Coalesce with an existing in-flight download for the same (item, version).
         let key = (item.local_id, version.clone());
         let (download, is_initiator) = {
@@ -309,6 +380,9 @@ impl HydrationCache {
             let db = Arc::clone(&self.db);
             let blobs_dir = self.blobs_dir.clone();
             let cache_limit_bytes = self.cache_limit_bytes;
+            let bandwidth_limit_bps = self.bandwidth_limit_bps;
+            let progress_tx = self.progress_tx.clone();
+            let active_downloads = Arc::clone(&self.active_downloads);
             let leases = Arc::clone(&self.leases);
             let in_flight = Arc::clone(&self.in_flight);
             let dl_task = Arc::clone(&download);
@@ -316,6 +390,7 @@ impl HydrationCache {
             let expected_size = item.size;
             let local_id = item.local_id;
 
+            active_downloads.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
                 let outcome = run_streaming_download(
                     drive.as_ref(),
@@ -323,6 +398,8 @@ impl HydrationCache {
                     &blobs_dir,
                     &leases,
                     cache_limit_bytes,
+                    bandwidth_limit_bps,
+                    &progress_tx,
                     local_id,
                     &remote_id,
                     &version,
@@ -339,6 +416,7 @@ impl HydrationCache {
                     st.error = Some(err.to_string());
                 }
 
+                active_downloads.fetch_sub(1, Ordering::Relaxed);
                 in_flight.lock().unwrap().remove(&key);
                 dl_task.notify.notify_waiters();
             });
@@ -376,6 +454,8 @@ async fn run_streaming_download(
     blobs_dir: &Path,
     leases: &Arc<LeaseRegistry>,
     cache_limit_bytes: u64,
+    bandwidth_limit_bps: Option<u64>,
+    progress_tx: &broadcast::Sender<TransferProgressEvent>,
     local_id: LocalItemId,
     remote_id: &str,
     version: &ContentVersion,
@@ -391,6 +471,7 @@ async fn run_streaming_download(
 
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
+    let started_at = Instant::now();
 
     while let Some(chunk_res) = rx.recv().await {
         let chunk = chunk_res?;
@@ -402,6 +483,21 @@ async fn run_streaming_download(
             st.written = written;
         }
         dl.notify.notify_waiters();
+        let _ = progress_tx.send(TransferProgressEvent {
+            item_id: local_id,
+            bytes: written,
+            total: expected_size,
+        });
+
+        if let Some(bps) = bandwidth_limit_bps
+            && bps > 0
+        {
+            let expected_elapsed = Duration::from_secs_f64(written as f64 / bps as f64);
+            let actual_elapsed = started_at.elapsed();
+            if expected_elapsed > actual_elapsed {
+                tokio::time::sleep(expected_elapsed - actual_elapsed).await;
+            }
+        }
     }
 
     file.sync_all()?;
@@ -444,6 +540,11 @@ async fn run_streaming_download(
 
     {
         let mut guard = db.lock().unwrap();
+        let blob_state = if guard.effective_policy(local_id)? == PinPolicy::Pinned {
+            "pinned"
+        } else {
+            "cached"
+        };
         guard.insert_blob(&BlobRow {
             blob_id: blob_id.clone(),
             local_id: Some(local_id),
@@ -452,7 +553,7 @@ async fn run_streaming_download(
             rel_path,
             size: written,
             sha256: actual_sha256,
-            state: "cached".into(),
+            state: blob_state.into(),
             last_accessed: Utc::now(),
         })?;
     }
@@ -528,6 +629,27 @@ fn fsync_dir(dir: &Path) -> Result<()> {
     let dir_file = File::open(dir)?;
     dir_file.sync_all()?;
     Ok(())
+}
+
+/// Returns available bytes for unprivileged writes on the filesystem containing `path`.
+#[cfg(unix)]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+pub fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// Renders a read-only launcher payload for a native Google Docs/Sheets/Slides item.
