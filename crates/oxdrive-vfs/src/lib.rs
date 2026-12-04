@@ -4,6 +4,7 @@
 //! real editor and file-manager op traces under `tests/traces/`.
 //! Phase 1 adds the read-only `oxdrive-core` FUSE3 adapter.
 
+pub mod readonly;
 pub mod trace;
 
 use thiserror::Error;
