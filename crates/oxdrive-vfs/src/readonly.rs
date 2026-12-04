@@ -208,7 +208,17 @@ mod linux {
                     let len = render_google_doc_launcher(item).len() as u64;
                     (FileType::RegularFile, 0o444, 1, len, len.div_ceil(512))
                 }
-                ItemKind::File | ItemKind::Shortcut => {
+                ItemKind::Shortcut => {
+                    let target_len = self
+                        .read_db
+                        .lock()
+                        .unwrap()
+                        .relative_shortcut_target_path(item.local_id)
+                        .map(|s| s.len() as u64)
+                        .unwrap_or(0);
+                    (FileType::Symlink, 0o777, 1, target_len, 0)
+                }
+                ItemKind::File => {
                     let size = item.size.unwrap_or(0);
                     let hydrated = self
                         .read_db
@@ -306,10 +316,10 @@ mod linux {
             list.push((ino, FileType::Directory, ".".into()));
             list.push((ino, FileType::Directory, "..".into()));
             for d in dirents {
-                let ft = if d.item.kind == ItemKind::Folder {
-                    FileType::Directory
-                } else {
-                    FileType::RegularFile
+                let ft = match d.item.kind {
+                    ItemKind::Folder => FileType::Directory,
+                    ItemKind::Shortcut => FileType::Symlink,
+                    ItemKind::File | ItemKind::GoogleDoc => FileType::RegularFile,
                 };
                 list.push((d.item.local_id.as_u64(), ft, d.display_name));
             }
@@ -320,6 +330,18 @@ mod linux {
                 }
             }
             reply.ok();
+        }
+
+        fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+            let target = self
+                .read_db
+                .lock()
+                .unwrap()
+                .relative_shortcut_target_path(LocalItemId(ino as i64));
+            match target {
+                Ok(path) => reply.data(path.as_bytes()),
+                Err(_) => reply.error(libc::ENOENT),
+            }
         }
 
         fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {

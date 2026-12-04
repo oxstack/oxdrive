@@ -8,7 +8,7 @@ Instructions for any agent (or human) working in this repository.
 
 ## Where the project is
 
-Phases 0–3 implemented and verified. Done:
+Phases 0–4 implemented and verified. Done:
 - Phase 0: Workspace scaffold, OAuth2 PKCE + strict keyring store (`OXDRIVE_TOKEN_STORE=file` explicit opt-in only), `DriveApi` + `FakeDrive`, FUSE3 op-trace logger (`oxdrive trace`) with 4 recorded Linux editor traces in `tests/traces/`, GitHub Actions CI, live Drive v3 smoke & concurrency probes confirmed against a real account.
 - Phase 1–2 + Hardening Pass:
   - Non-blocking async FUSE3 `read()` (spawns on Tokio so slow downloads never freeze `ls`/`stat`).
@@ -24,11 +24,15 @@ Phases 0–3 implemented and verified. Done:
   - Seeded randomized property-test simulator (`tests/simulator_invariants.rs`: 12 read/pin seeds + 16 bidirectional write seeds) plus kill-at-every-failpoint crash-recovery tests (`tests/phase3_write_sync.rs`).
   - Writable Linux FUSE3 adapter (`oxdrive-vfs/src/writable.rs`) with coherent working files, `O_TRUNC` base-hydration skip, `fsync` dirty markers, atomic-rename inode aliasing, and real Linux FUSE3 + live Vim e2e verification (`tests/fuse_writable.rs`).
   - Daemon writable mount & `UploadWorker` integration, `oxdrive sync --wait`, `oxdrive conflicts`, and `oxdrive daemon install` (`systemd --user` unit with `fusermount3 -u -z`).
+- Phase 4 (Shared Namespace & Capabilities):
+  - Migration v5 (`scopes`, `scope_items`, `view_entries`, `shortcut_targets`) and `scopes.rs`.
+  - Multi-feed `SyncEngine`: independent per-Shared-Drive `changes.list(driveId=...)` feeds under `/Shared drives/<Drive>/` (never relying on user feed for member Shared Drives) plus query-backed `/Shared with me/` view anchoring direct non-member shares and inaccessible-parent items.
+  - Cycle-safe shortcut resolution exposed as relative POSIX symlinks (`FileType::Symlink` + `readlink`) in `oxdrive-vfs`, with dangling `.oxdrive-broken-shortcut-*` targets for broken shortcuts.
+  - Per-operation Drive capability enforcement (`can_add_children`, `can_edit`, `can_rename`, `can_trash`, read-only synthetic scope containers), cross-scope `EXDEV` across `My Drive` / `Shared drives` / `Shared with me`, and revocation-during-edit conflict rescue into `My Drive` (both polled removals and live `403`/`404` denials).
 
 Next, in order:
 
-1. Phase 4: Shared Drives, `Shared with me`, shortcuts, and per-operation capability enforcement.
-2. Phase 5: `oxdrive-ui` GPUI app (Linux & macOS) + macOS mount backend.
+1. Phase 5: `oxdrive-ui` GPUI app (Linux & macOS) + macOS mount backend.
 
 Do not start a later phase's work early. In particular: no shared-drive tables or macOS platform code before their phase.
 

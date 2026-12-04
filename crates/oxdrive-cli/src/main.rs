@@ -345,7 +345,16 @@ fn item_display_state(
             }
         }
         ItemKind::GoogleDoc => "gdoc",
-        ItemKind::Shortcut => "link",
+        ItemKind::Shortcut => {
+            if matches!(
+                db.resolve_shortcut_target(item.local_id)?,
+                oxdrive_core::scopes::ShortcutResolution::Resolved(_)
+            ) {
+                "link"
+            } else {
+                "link!"
+            }
+        }
         ItemKind::File => {
             let hydrated = db.has_hydrated_blob(item.local_id)?;
             match (eff, hydrated) {
@@ -1002,6 +1011,11 @@ fn handle_db(command: DbCommand, paths: &AppPaths) -> Result<()> {
             println!("dirty_files:    {}", stats.dirty_files);
             println!("pending_ops:    {}", stats.pending_operations);
             println!("conflicts:      {}", stats.unresolved_conflicts);
+            println!("scopes:         {}", stats.scopes);
+            println!(
+                "shortcuts:      {} (broken={})",
+                stats.shortcuts, stats.broken_shortcuts
+            );
             println!("change_seq:     {}", stats.latest_change_seq);
         }
     }

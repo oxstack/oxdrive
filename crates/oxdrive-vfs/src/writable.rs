@@ -153,12 +153,29 @@ mod linux {
                 .unwrap_or(UNIX_EPOCH);
 
             let (kind, perm, nlink, size, blocks) = match item.kind {
-                ItemKind::Folder => (FileType::Directory, 0o755, 2, 0, 0),
+                ItemKind::Folder => {
+                    let perm = if item.capabilities.can_add_children {
+                        0o755
+                    } else {
+                        0o555
+                    };
+                    (FileType::Directory, perm, 2, 0, 0)
+                }
                 ItemKind::GoogleDoc => {
                     let len = render_google_doc_launcher(item).len() as u64;
                     (FileType::RegularFile, 0o444, 1, len, len.div_ceil(512))
                 }
-                ItemKind::File | ItemKind::Shortcut => {
+                ItemKind::Shortcut => {
+                    let target_len = self
+                        .read_db
+                        .lock()
+                        .unwrap()
+                        .relative_shortcut_target_path(item.local_id)
+                        .map(|s| s.len() as u64)
+                        .unwrap_or(0);
+                    (FileType::Symlink, 0o777, 1, target_len, 0)
+                }
+                ItemKind::File => {
                     let perm = if item.capabilities.can_edit {
                         0o644
                     } else {
@@ -502,10 +519,10 @@ mod linux {
             list.push((ino, FileType::Directory, ".".into()));
             list.push((ino, FileType::Directory, "..".into()));
             for d in dirents {
-                let ft = if d.item.kind == ItemKind::Folder {
-                    FileType::Directory
-                } else {
-                    FileType::RegularFile
+                let ft = match d.item.kind {
+                    ItemKind::Folder => FileType::Directory,
+                    ItemKind::Shortcut => FileType::Symlink,
+                    ItemKind::File | ItemKind::GoogleDoc => FileType::RegularFile,
                 };
                 list.push((d.item.local_id.as_u64(), ft, d.display_name));
             }
@@ -516,6 +533,22 @@ mod linux {
                 }
             }
             reply.ok();
+        }
+
+        fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+            let local_id = self.canonical_id(ino);
+            let target = self
+                .read_db
+                .lock()
+                .unwrap()
+                .relative_shortcut_target_path(local_id);
+            match target {
+                Ok(path) => reply.data(path.as_bytes()),
+                Err(e) => {
+                    debug!(ino, error = %e, "readlink failed");
+                    reply.error(libc::ENOENT);
+                }
+            }
         }
 
         fn create(
