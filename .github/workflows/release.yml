@@ -4,26 +4,50 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build & publish (e.g. v0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build-linux-x86_64:
-    runs-on: ubuntu-latest
+  build:
+    name: Build (${{ matrix.asset }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: oxdrive-linux-x86_64.tar.gz
+          - runner: ubuntu-24.04-arm
+            asset: oxdrive-linux-aarch64.tar.gz
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
-      - name: Install system dependencies
+      - name: Install FUSE3 and GPUI Linux headers
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfuse3-dev libsqlite3-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libvulkan-dev libfontconfig1-dev libdbus-1-dev libxcb1-dev
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            libfuse3-dev pkg-config clang cmake libssl-dev \
+            libfontconfig-dev libfreetype-dev libglib2.0-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libasound2-dev
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
         env:
@@ -31,20 +55,43 @@ jobs:
           OXDRIVE_DEFAULT_CLIENT_SECRET: ${{ secrets.OXDRIVE_DEFAULT_CLIENT_SECRET }}
         run: cargo build --release -p oxdrive-cli -p oxdrive-daemon -p oxdrive-ui
 
-      - name: Package archive and SHA256SUMS
+      - name: Package release tarball
         run: |
-          mkdir -p dist/stage
+          mkdir -p dist/stage/packaging
           cp target/release/oxdrive dist/stage/
           cp target/release/oxdrive-daemon dist/stage/
           cp target/release/oxdrive-ui dist/stage/
-          tar -czf dist/oxdrive-linux-x86_64.tar.gz -C dist/stage oxdrive oxdrive-daemon oxdrive-ui
-          (cd dist && sha256sum oxdrive-linux-x86_64.tar.gz > SHA256SUMS)
-          cat dist/SHA256SUMS
+          cp packaging/dev.oxstack.oxdrive.desktop dist/stage/packaging/
+          cp packaging/dev.oxstack.oxdrive.svg dist/stage/packaging/
+          tar -czf "dist/${{ matrix.asset }}" -C dist/stage \
+            oxdrive oxdrive-daemon oxdrive-ui packaging
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum oxdrive-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
-            dist/oxdrive-linux-x86_64.tar.gz
+            dist/oxdrive-*.tar.gz
             dist/SHA256SUMS
