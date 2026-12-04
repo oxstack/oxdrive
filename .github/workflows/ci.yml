@@ -26,4 +26,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        env:
+          OXDRIVE_REQUIRE_FUSE_TESTS: "1"
         run: cargo test --workspace

@@ -34,6 +34,7 @@ mod linux {
     };
     use oxdrive_core::CoreError;
     use oxdrive_core::cache::{HydrationCache, ProgressiveReadHandle, render_google_doc_launcher};
+    use oxdrive_core::coalesce::WorkingFileLocks;
     use oxdrive_core::db::ReplicaDb;
     use oxdrive_core::model::{ContentVersion, ItemKind, ItemRecord, LocalItemId};
     use oxdrive_core::uploader::UploadWorker;
@@ -74,14 +75,15 @@ mod linux {
         uploader: Arc<UploadWorker>,
         blobs_dir: PathBuf,
         working_dir: PathBuf,
+        working_locks: Arc<WorkingFileLocks>,
         settle_secs: i64,
         rt: Handle,
         policy: HydrationPolicy,
         uid: u32,
         gid: u32,
-        next_fh: AtomicU64,
-        handles: Mutex<HashMap<u64, Arc<OpenHandle>>>,
-        working: Mutex<HashMap<LocalItemId, Arc<WorkingFileState>>>,
+        next_fh: Arc<AtomicU64>,
+        handles: Arc<Mutex<HashMap<u64, Arc<OpenHandle>>>>,
+        working: Arc<Mutex<HashMap<LocalItemId, Arc<WorkingFileState>>>>,
         /// Maps absorbed staging inodes (from atomic `rename(.tmp -> target)`) to the surviving
         /// established `LocalItemId`, because the Linux FUSE kernel keeps the source inode number
         /// in its dcache entry for `target` until the next `lookup`!
@@ -103,6 +105,7 @@ mod linux {
             policy: HydrationPolicy,
         ) -> std::io::Result<Self> {
             std::fs::create_dir_all(&working_dir)?;
+            let working_locks = uploader.working_locks();
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
             Ok(Self {
                 account_id,
@@ -112,14 +115,15 @@ mod linux {
                 uploader,
                 blobs_dir,
                 working_dir,
+                working_locks,
                 settle_secs: settle_secs.max(0),
                 rt,
                 policy,
                 uid,
                 gid,
-                next_fh: AtomicU64::new(1),
-                handles: Mutex::new(HashMap::new()),
-                working: Mutex::new(HashMap::new()),
+                next_fh: Arc::new(AtomicU64::new(1)),
+                handles: Arc::new(Mutex::new(HashMap::new())),
+                working: Arc::new(Mutex::new(HashMap::new())),
                 inode_aliases: Mutex::new(HashMap::new()),
             })
         }
@@ -243,14 +247,21 @@ mod linux {
             }
         }
 
-        /// Ensures a coherent shared `WorkingFileState` exists for `item`.
-        /// If `truncate == true`, skips base hydration while retaining `item.content_version()`.
-        fn ensure_working_file(
+        /// Ensures a coherent shared `WorkingFileState` exists for `item`, holding the per-item
+        /// `WorkingFileLocks` lock and recording `dirty_markers.open_writers` when `add_writer` is
+        /// true. Must be called only for local/fast paths (`truncate`, already active/local); slow
+        /// remote base hydration is spawned asynchronously onto Tokio in `open()`.
+        fn ensure_working_file_local(
             &self,
             item: &ItemRecord,
             truncate: bool,
             add_writer: bool,
         ) -> Result<Arc<WorkingFileState>, i32> {
+            let item_lock = self.working_locks.lock_for(item.local_id);
+            let _lock_guard = item_lock.lock().unwrap();
+            let wp = self.working_path(item.local_id);
+            let wp_str = wp.to_string_lossy().to_string();
+
             // Fast path: already active in `self.working`.
             {
                 let map = self.working.lock().unwrap();
@@ -261,16 +272,18 @@ mod linux {
                         ws.dirty.store(true, Ordering::Release);
                     }
                     if add_writer {
+                        self.write_db
+                            .lock()
+                            .unwrap()
+                            .mark_open_for_write(item.local_id, &wp_str, &ws.base_version)
+                            .map_err(|_| libc::EIO)?;
                         ws.open_writers.fetch_add(1, Ordering::AcqRel);
                     }
                     return Ok(Arc::clone(ws));
                 }
             }
 
-            let wp = self.working_path(item.local_id);
             let mut base_version = item.content_version();
-
-            // Check if a persisted dirty marker or unacked generation already exists on disk.
             let (existing_dirty, unacked_blob_path) = {
                 let db = self.read_db.lock().unwrap();
                 let dm = db.get_dirty_marker(item.local_id).ok().flatten();
@@ -328,21 +341,17 @@ mod linux {
                     .open(&wp)
                     .map_err(|_| libc::EIO)?
             } else {
-                // Hydrate base bytes from Drive/cache before in-place overwrite/append.
-                let lease = self
-                    .rt
-                    .block_on(self.cache.fetch_content_lease(item))
-                    .map_err(|e| {
-                        warn!(local_id = item.local_id.0, error = %e, "base hydration failed on writable open");
-                        libc::EIO
-                    })?;
-                std::fs::copy(lease.path(), &wp).map_err(|_| libc::EIO)?;
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&wp)
-                    .map_err(|_| libc::EIO)?
+                // Needs remote base hydration — signal caller to handle asynchronously!
+                return Err(libc::EAGAIN);
             };
+
+            if add_writer {
+                self.write_db
+                    .lock()
+                    .unwrap()
+                    .mark_open_for_write(item.local_id, &wp_str, &base_version)
+                    .map_err(|_| libc::EIO)?;
+            }
 
             let ws = Arc::new(WorkingFileState {
                 path: wp,
@@ -352,14 +361,10 @@ mod linux {
                 dirty: AtomicBool::new(truncate),
             });
 
-            let mut map = self.working.lock().unwrap();
-            if let Some(existing) = map.get(&item.local_id) {
-                if add_writer {
-                    existing.open_writers.fetch_add(1, Ordering::AcqRel);
-                }
-                return Ok(Arc::clone(existing));
-            }
-            map.insert(item.local_id, Arc::clone(&ws));
+            self.working
+                .lock()
+                .unwrap()
+                .insert(item.local_id, Arc::clone(&ws));
             Ok(ws)
         }
     }
@@ -417,7 +422,7 @@ mod linux {
             _gid: Option<u32>,
             size: Option<u64>,
             _atime: Option<TimeOrNow>,
-            _mtime: Option<TimeOrNow>,
+            mtime: Option<TimeOrNow>,
             _ctime: Option<SystemTime>,
             _fh: Option<u64>,
             _crtime: Option<SystemTime>,
@@ -449,8 +454,44 @@ mod linux {
                     reply.error(libc::EISDIR);
                     return;
                 }
-                match self.ensure_working_file(&item, new_size == 0, false) {
+                let ws_res = match self.ensure_working_file_local(&item, new_size == 0, false) {
+                    Ok(ws) => Ok(ws),
+                    Err(libc::EAGAIN) => {
+                        // Non-zero truncate on unhydrated file: hydrate base bytes then set_len.
+                        let wp = self.working_path(local_id);
+                        let lease = self
+                            .rt
+                            .block_on(self.cache.fetch_content_lease(&item))
+                            .map_err(|_| libc::EIO);
+                        lease.and_then(|l| {
+                            let item_lock = self.working_locks.lock_for(local_id);
+                            let _g = item_lock.lock().unwrap();
+                            std::fs::copy(l.path(), &wp).map_err(|_| libc::EIO)?;
+                            let f = OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&wp)
+                                .map_err(|_| libc::EIO)?;
+                            let ws = Arc::new(WorkingFileState {
+                                path: wp,
+                                base_version: item.content_version(),
+                                file: Mutex::new(f),
+                                open_writers: AtomicUsize::new(0),
+                                dirty: AtomicBool::new(true),
+                            });
+                            self.working
+                                .lock()
+                                .unwrap()
+                                .insert(local_id, Arc::clone(&ws));
+                            Ok(ws)
+                        })
+                    }
+                    Err(e) => Err(e),
+                };
+                match ws_res {
                     Ok(ws) => {
+                        let item_lock = self.working_locks.lock_for(local_id);
+                        let _g = item_lock.lock().unwrap();
                         {
                             let f = ws.file.lock().unwrap();
                             if f.set_len(new_size).is_err() || f.sync_all().is_err() {
@@ -469,8 +510,17 @@ mod linux {
                                 reply.error(libc::EIO);
                                 return;
                             }
-                            if ws.open_writers.load(Ordering::Acquire) == 0 {
-                                let _ = wdb.mark_dirty_closed(local_id, new_size);
+                            if ws.open_writers.load(Ordering::Acquire) == 0
+                                && wdb
+                                    .mark_dirty_closed_with_settle(
+                                        local_id,
+                                        new_size,
+                                        self.settle_secs,
+                                    )
+                                    .is_err()
+                            {
+                                reply.error(libc::EIO);
+                                return;
                             }
                         }
                         if ws.open_writers.load(Ordering::Acquire) == 0 {
@@ -483,6 +533,14 @@ mod linux {
                         return;
                     }
                 }
+            }
+
+            if let Some(mt) = mtime {
+                let dt: chrono::DateTime<chrono::Utc> = match mt {
+                    TimeOrNow::SpecificTime(st) => st.into(),
+                    TimeOrNow::Now => chrono::Utc::now(),
+                };
+                let _ = self.write_db.lock().unwrap().local_set_mtime(local_id, dt);
             }
 
             let refreshed = self
@@ -583,7 +641,7 @@ mod linux {
                 }
             };
 
-            match self.ensure_working_file(&item, true, true) {
+            match self.ensure_working_file_local(&item, true, true) {
                 Ok(ws) => {
                     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
                     self.handles.lock().unwrap().insert(
@@ -676,7 +734,7 @@ mod linux {
                     reply.error(libc::EROFS);
                     return;
                 }
-                match self.ensure_working_file(&item, wants_trunc, true) {
+                match self.ensure_working_file_local(&item, wants_trunc, true) {
                     Ok(ws) => {
                         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
                         self.handles.lock().unwrap().insert(
@@ -687,6 +745,89 @@ mod linux {
                             }),
                         );
                         reply.opened(fh, 0);
+                    }
+                    Err(libc::EAGAIN) => {
+                        // Non-blocking async write-open: hydrate base bytes + copy into working
+                        // file on Tokio so the FUSE thread NEVER freezes `ls`/`stat`!
+                        let cache = Arc::clone(&self.cache);
+                        let write_db = Arc::clone(&self.write_db);
+                        let working_locks = Arc::clone(&self.working_locks);
+                        let working = Arc::clone(&self.working);
+                        let handles = Arc::clone(&self.handles);
+                        let next_fh = Arc::clone(&self.next_fh);
+                        let wp = self.working_path(local_id);
+
+                        self.rt.spawn(async move {
+                            let lease = match cache.fetch_content_lease(&item).await {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    warn!(
+                                        local_id = local_id.0,
+                                        error = %e,
+                                        "async base hydration failed on writable open"
+                                    );
+                                    reply.error(libc::EIO);
+                                    return;
+                                }
+                            };
+                            let base_ver = item.content_version();
+                            let wp_str = wp.to_string_lossy().to_string();
+                            let ws_res: Result<Arc<WorkingFileState>, i32> = (|| {
+                                let item_lock = working_locks.lock_for(local_id);
+                                let _guard = item_lock.lock().unwrap();
+                                if let Some(existing) =
+                                    working.lock().unwrap().get(&local_id).cloned()
+                                {
+                                    write_db
+                                        .lock()
+                                        .unwrap()
+                                        .mark_open_for_write(
+                                            local_id,
+                                            &wp_str,
+                                            &existing.base_version,
+                                        )
+                                        .map_err(|_| libc::EIO)?;
+                                    existing.open_writers.fetch_add(1, Ordering::AcqRel);
+                                    return Ok(existing);
+                                }
+                                std::fs::copy(lease.path(), &wp).map_err(|_| libc::EIO)?;
+                                let file = OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .open(&wp)
+                                    .map_err(|_| libc::EIO)?;
+                                write_db
+                                    .lock()
+                                    .unwrap()
+                                    .mark_open_for_write(local_id, &wp_str, &base_ver)
+                                    .map_err(|_| libc::EIO)?;
+                                let ws = Arc::new(WorkingFileState {
+                                    path: wp,
+                                    base_version: base_ver,
+                                    file: Mutex::new(file),
+                                    open_writers: AtomicUsize::new(1),
+                                    dirty: AtomicBool::new(false),
+                                });
+                                working.lock().unwrap().insert(local_id, Arc::clone(&ws));
+                                Ok(ws)
+                            })(
+                            );
+
+                            match ws_res {
+                                Ok(ws) => {
+                                    let fh = next_fh.fetch_add(1, Ordering::Relaxed);
+                                    handles.lock().unwrap().insert(
+                                        fh,
+                                        Arc::new(OpenHandle::Working {
+                                            state: ws,
+                                            writable: true,
+                                        }),
+                                    );
+                                    reply.opened(fh, 0);
+                                }
+                                Err(errno) => reply.error(errno),
+                            }
+                        });
                     }
                     Err(errno) => reply.error(errno),
                 }
@@ -895,7 +1036,7 @@ mod linux {
         fn write(
             &mut self,
             _req: &Request<'_>,
-            _ino: u64,
+            ino: u64,
             fh: u64,
             offset: i64,
             data: &[u8],
@@ -908,6 +1049,7 @@ mod linux {
                 reply.error(libc::EINVAL);
                 return;
             }
+            let local_id = self.canonical_id(ino);
             let handle = self.handles.lock().unwrap().get(&fh).cloned();
             let Some(handle) = handle else {
                 reply.error(libc::EBADF);
@@ -922,6 +1064,8 @@ mod linux {
                 return;
             }
 
+            let item_lock = self.working_locks.lock_for(local_id);
+            let _guard = item_lock.lock().unwrap();
             let written = {
                 let f = state.file.lock().unwrap();
                 f.write_at(data, offset as u64)
@@ -983,11 +1127,46 @@ mod linux {
         fn flush(
             &mut self,
             _req: &Request<'_>,
-            _ino: u64,
-            _fh: u64,
+            ino: u64,
+            fh: u64,
             _lock_owner: u64,
             reply: ReplyEmpty,
         ) {
+            let local_id = self.canonical_id(ino);
+            let handle = self.handles.lock().unwrap().get(&fh).cloned();
+            if let Some(h) = handle
+                && let OpenHandle::Working { state, writable } = h.as_ref()
+                && *writable
+                && state.dirty.load(Ordering::Acquire)
+            {
+                let item_lock = self.working_locks.lock_for(local_id);
+                let _guard = item_lock.lock().unwrap();
+                let size = {
+                    let f = state.file.lock().unwrap();
+                    if f.sync_all().is_err() {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                    match f.metadata() {
+                        Ok(m) => m.len(),
+                        Err(_) => {
+                            reply.error(libc::EIO);
+                            return;
+                        }
+                    }
+                };
+                let path_str = state.path.to_string_lossy().to_string();
+                if let Err(e) = self.write_db.lock().unwrap().mark_dirty_fsync(
+                    local_id,
+                    &path_str,
+                    &state.base_version,
+                    size,
+                ) {
+                    warn!(ino, error = %e, "flush dirty marker commit failed; returning EIO");
+                    reply.error(libc::EIO);
+                    return;
+                }
+            }
             reply.ok();
         }
 
@@ -1007,30 +1186,42 @@ mod linux {
                 && let OpenHandle::Working { state, writable } = handle.as_ref()
                 && *writable
             {
+                let item_lock = self.working_locks.lock_for(local_id);
+                let _guard = item_lock.lock().unwrap();
                 let prev = state.open_writers.fetch_sub(1, Ordering::AcqRel);
-                if prev == 1 {
+                let size = {
+                    let f = state.file.lock().unwrap();
                     if state.dirty.load(Ordering::Acquire) {
-                        let size = {
-                            let f = state.file.lock().unwrap();
-                            let _ = f.sync_all();
-                            f.metadata().map(|m| m.len()).unwrap_or(0)
-                        };
-                        let path_str = state.path.to_string_lossy().to_string();
+                        let _ = f.sync_all();
+                    }
+                    f.metadata().map(|m| m.len()).unwrap_or(0)
+                };
+                if prev == 1 {
+                    let path_str = state.path.to_string_lossy().to_string();
+                    {
+                        let mut wdb = self.write_db.lock().unwrap();
+                        if state.dirty.load(Ordering::Acquire)
+                            && let Err(e) =
+                                wdb.mark_dirty_fsync(local_id, &path_str, &state.base_version, size)
                         {
-                            let mut wdb = self.write_db.lock().unwrap();
-                            let _ = wdb.mark_dirty_fsync(
-                                local_id,
-                                &path_str,
-                                &state.base_version,
-                                size,
-                            );
-                            let _ = wdb.mark_dirty_closed(local_id, size);
+                            warn!(ino, error = %e, "release dirty marker persist failed");
                         }
-                        self.uploader.notify();
+                        if let Err(e) =
+                            wdb.mark_dirty_closed_with_settle(local_id, size, self.settle_secs)
+                        {
+                            warn!(ino, error = %e, "release mark_dirty_closed failed");
+                        }
                     }
                     // Drop active handle entry while keeping `working/work-<id>` on disk for
-                    // UploadWorker to snapshot into an immutable generation.
+                    // UploadWorker to snapshot into an immutable generation after settle window.
                     self.working.lock().unwrap().remove(&local_id);
+                    self.uploader.notify();
+                } else if let Err(e) = self.write_db.lock().unwrap().mark_dirty_closed_with_settle(
+                    local_id,
+                    size,
+                    self.settle_secs,
+                ) {
+                    warn!(ino, error = %e, "release open_writers decrement failed");
                 }
             }
             reply.ok();
@@ -1097,6 +1288,8 @@ mod linux {
                             map.remove(&absorbed_src);
                             map.remove(&outcome.surviving_id);
                         }
+                        let dst_lock = self.working_locks.lock_for(outcome.surviving_id);
+                        let _dst_guard = dst_lock.lock().unwrap();
                         if src_wp.exists() && std::fs::rename(&src_wp, &dst_wp).is_ok() {
                             let dst_str = dst_wp.to_string_lossy().to_string();
                             let size = std::fs::metadata(&dst_wp).map(|m| m.len()).unwrap_or(0);
@@ -1113,7 +1306,11 @@ mod linux {
                                     size,
                                 );
                                 if dm.closed_at.is_some() {
-                                    let _ = wdb.mark_dirty_closed(outcome.surviving_id, size);
+                                    let _ = wdb.mark_dirty_closed_with_settle(
+                                        outcome.surviving_id,
+                                        size,
+                                        self.settle_secs,
+                                    );
                                 }
                             }
                         }

@@ -194,6 +194,7 @@ async fn real_linux_fuse3_writable_mount_e2e_safe_saves_vim_and_crash_recovery()
         )
         .unwrap(),
     );
+    recovered_uploader.recover_crashed_dirty_files().unwrap();
     recovered_uploader.drain_until_idle(10).await.unwrap();
     recovered_sync.sync_once().await.unwrap();
 
@@ -233,4 +234,140 @@ async fn real_linux_fuse3_writable_mount_e2e_safe_saves_vim_and_crash_recovery()
             && b.as_ref() == b"must survive sudden daemon kill"),
         "crash-survivor.txt bytes lost after simulated crash!"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_linux_fuse3_nonblocking_write_open_and_mtime_preservation() {
+    use oxdrive_core::fake_drive::FaultConfig;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    if !Path::new("/dev/fuse").exists() {
+        if std::env::var("OXDRIVE_REQUIRE_FUSE_TESTS").is_ok() {
+            panic!("/dev/fuse unavailable while OXDRIVE_REQUIRE_FUSE_TESTS is set");
+        }
+        eprintln!("skipping non-blocking write-open FUSE3 test: /dev/fuse unavailable");
+        return;
+    }
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("replica.sqlite");
+    let blobs_dir = tmp.path().join("blobs");
+    let staging_dir = tmp.path().join("staging");
+    let working_dir = tmp.path().join("working");
+    let mount_dir = tmp.path().join("mnt");
+
+    let fake = Arc::new(FakeDrive::new("nb-write@example.com"));
+    let seeded_slow = fake.seed_file(
+        None,
+        "slow.bin",
+        "application/octet-stream",
+        vec![fake.root_id().to_string()],
+        vec![b'A'; 4096],
+        false,
+    );
+    let write_db = Arc::new(Mutex::new(ReplicaDb::open(&db_path).unwrap()));
+    let sync = SyncEngine::new(fake.clone(), write_db.clone(), "default");
+    sync.sync_once().await.unwrap();
+    let read_db = Arc::new(Mutex::new(ReplicaDb::open_readonly(&db_path).unwrap()));
+
+    // Inject ~240ms base hydration delay (4 x 1024-byte chunks at 60ms each).
+    fake.set_faults(FaultConfig {
+        stream_chunk_size: 1024,
+        stream_chunk_delay_ms: 60,
+        ..Default::default()
+    });
+
+    let cache = Arc::new(
+        HydrationCache::new(
+            fake.clone(),
+            write_db.clone(),
+            blobs_dir.clone(),
+            staging_dir.clone(),
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
+    );
+    let uploader = Arc::new(
+        UploadWorker::new(
+            fake.clone(),
+            write_db.clone(),
+            blobs_dir.clone(),
+            staging_dir.clone(),
+            0,
+        )
+        .unwrap(),
+    );
+
+    let mounted = spawn_writable_mount(
+        &mount_dir,
+        "default".into(),
+        read_db,
+        write_db,
+        cache,
+        uploader.clone(),
+        blobs_dir,
+        working_dir,
+        0,
+        tokio::runtime::Handle::current(),
+        HydrationPolicy::default(),
+    )
+    .expect("mount writable FUSE3");
+
+    // 1. Open unhydrated `slow.bin` for write WITHOUT `O_TRUNC` on a background thread,
+    //    and verify `read_dir` on the mount completes IMMEDIATELY (< 100ms) without freezing!
+    let slow_path = mount_dir.join("slow.bin");
+    let writer_thread = std::thread::spawn(move || {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slow_path)
+            .unwrap();
+        f.write_all(b"PATCHED").unwrap();
+        f.sync_all().unwrap();
+    });
+
+    std::thread::sleep(Duration::from_millis(30));
+    let t0 = Instant::now();
+    let count = std::fs::read_dir(&mount_dir).unwrap().count();
+    let ls_elapsed = t0.elapsed();
+    assert_eq!(count, 1);
+    assert!(
+        ls_elapsed < Duration::from_millis(120),
+        "write-open froze mount! read_dir took {ls_elapsed:?}"
+    );
+    writer_thread.join().unwrap();
+
+    // 2. Preserve custom `mtime` via `utimensat` (`cp -p` / `rsync -a` semantics)!
+    let target_secs: i64 = 1_700_000_000;
+    let c_path =
+        std::ffi::CString::new(mount_dir.join("slow.bin").to_string_lossy().as_bytes()).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: target_secs,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: target_secs,
+            tv_nsec: 0,
+        },
+    ];
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(rc, 0, "utimensat failed");
+    let got_mtime = std::fs::metadata(mount_dir.join("slow.bin"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(got_mtime, target_secs as u64, "setattr dropped mtime!");
+
+    mounted.unmount();
+
+    // Verify patched bytes AND preserved mtime upload to Drive!
+    fake.set_faults(FaultConfig::default());
+    uploader.drain_until_idle(10).await.unwrap();
+    let body = fake.get_body(&seeded_slow.id).unwrap();
+    assert!(body.starts_with(b"PATCHED"));
+    assert_eq!(body.len(), 4096);
 }

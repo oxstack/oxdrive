@@ -8,31 +8,40 @@ Instructions for any agent (or human) working in this repository.
 
 ## Where the project is
 
-Phases 0–4 implemented and verified. Done:
-- Phase 0: Workspace scaffold, OAuth2 PKCE + strict keyring store (`OXDRIVE_TOKEN_STORE=file` explicit opt-in only), `DriveApi` + `FakeDrive`, FUSE3 op-trace logger (`oxdrive trace`) with 4 recorded Linux editor traces in `tests/traces/`, GitHub Actions CI, live Drive v3 smoke & concurrency probes confirmed against a real account.
-- Phase 1–2 + Hardening Pass:
+Phases 0–4 implemented (tested in CI against `FakeDrive`, 44-seed simulator, and real Linux FUSE3; see **Verification status** below for what still needs real desktop testing before production use):
+- Phase 0: Workspace scaffold, OAuth2 PKCE + strict keyring store (`OXDRIVE_TOKEN_STORE=file` explicit opt-in only), `DriveApi` + `FakeDrive`, FUSE3 op-trace logger (`oxdrive trace`) with 4 scripted Linux traces in `tests/traces/`, GitHub Actions CI (`OXDRIVE_REQUIRE_FUSE_TESTS=1`), live Drive v3 smoke & concurrency probes confirmed against a real account.
+- Phase 1–2 + Read Hardening:
   - Non-blocking async FUSE3 `read()` (spawns on Tokio so slow downloads never freeze `ls`/`stat`).
   - Dedicated read-only SQLite WAL connection for FUSE metadata + incremental `reconcile_dirents_for_items` on delta polls.
   - Sniff budget (128 KiB head & tail range requests for header sniffs and zip/mp4/PDF seek-to-end) + cancel-on-close for unpinned downloads + full `/proc/<pid>/cmdline` basename & 15-char `comm` caller policy.
   - Crawl/change-feed alignment (`corpora=user`, `trashed = false`, collaborator-owned items included, stale dirents deleted on unknown-parent moves).
   - HTTP client timeouts, 429 (`Retry-After`) + 5xx exponential backoff, separate `crawling` -> `replaying` -> `active` states, expired 410 `pageToken` auto-recovery, and streaming `UploadPayload::File` (no whole-file `Vec<u8>` RAM buffering).
-  - Per-item retry backoff in `HydrationWorker` (one 403/failing file never throttles pinning), superseded pinned/cached blob cleanup, orphaned staging cleanup on startup, and IPC/mount started before initial crawl.
-- Phase 3 (Writable Linux MVP & Bidirectional Sync):
-  - Migration v4 (`dirty_markers`, `generations`, `operations`, `conflicts`) and local-mutation guards in remote reconciliation.
-  - Settle-window op coalescer (`coalesce.rs`) replay-tested against every trace in `tests/traces/` plus Vim `backupcopy=no` and LibreOffice `.~lock.*#` patterns.
-  - Streaming resumable `UploadWorker` (`uploader.rs`) with `FICLONE` reflink snapshot fallback, strict 4-step crash-safe commit order, pre-generated ID lost-response recovery, pre-upload divergence conflict copies, and post-upload `revisions.list` interleaved-revision recovery (Section 5.4).
-  - Seeded randomized property-test simulator (`tests/simulator_invariants.rs`: 12 read/pin seeds + 16 bidirectional write seeds) plus kill-at-every-failpoint crash-recovery tests (`tests/phase3_write_sync.rs`).
-  - Writable Linux FUSE3 adapter (`oxdrive-vfs/src/writable.rs`) with coherent working files, `O_TRUNC` base-hydration skip, `fsync` dirty markers, atomic-rename inode aliasing, and real Linux FUSE3 + live Vim e2e verification (`tests/fuse_writable.rs`).
+  - Per-item retry backoff in `HydrationWorker`, superseded pinned/cached blob cleanup, orphaned staging cleanup on startup, and IPC/mount started before initial crawl.
+- Phase 3 + Write Hardening (Writable Linux MVP & Bidirectional Sync):
+  - Migrations v4 + v6 (`dirty_markers` with `open_writers`, `generations`, `operations` with `conflict_pregenerated_id`, `conflicts`).
+  - Settle-window op coalescer (`coalesce.rs`) gating snapshots & `create_file` on `open_writers == 0` with per-item `WorkingFileLocks` (fixing slow temp-then-rename saves > settle window and torn mid-write uploads; startup-only crash recovery resets `open_writers`).
+  - Streaming resumable `UploadWorker` (`uploader.rs`) with `Content-Range` session resume (`308`), pre-generated conflict-copy IDs, `FICLONE` reflink snapshot fallback, paginated `revisions.list` with pruned-base detection, `mtime` preservation, and local-state revert on `403` rename/trash.
+  - Writable Linux FUSE3 adapter (`oxdrive-vfs/src/writable.rs`) with non-blocking async write-open base hydration, `flush()` EIO error propagation, `utimensat`/`mtime` preservation, `O_TRUNC` base-hydration skip, and atomic-rename inode aliasing.
   - Daemon writable mount & `UploadWorker` integration, `oxdrive sync --wait`, `oxdrive conflicts`, and `oxdrive daemon install` (`systemd --user` unit with `fusermount3 -u -z`).
 - Phase 4 (Shared Namespace & Capabilities):
-  - Migration v5 (`scopes`, `scope_items`, `view_entries`, `shortcut_targets`) and `scopes.rs`.
-  - Multi-feed `SyncEngine`: independent per-Shared-Drive `changes.list(driveId=...)` feeds under `/Shared drives/<Drive>/` (never relying on user feed for member Shared Drives) plus query-backed `/Shared with me/` view anchoring direct non-member shares and inaccessible-parent items.
-  - Cycle-safe shortcut resolution exposed as relative POSIX symlinks (`FileType::Symlink` + `readlink`) in `oxdrive-vfs`, with dangling `.oxdrive-broken-shortcut-*` targets for broken shortcuts.
-  - Per-operation Drive capability enforcement (`can_add_children`, `can_edit`, `can_rename`, `can_trash`, read-only synthetic scope containers), cross-scope `EXDEV` across `My Drive` / `Shared drives` / `Shared with me`, and revocation-during-edit conflict rescue into `My Drive` (both polled removals and live `403`/`404` denials).
+  - Migration v5 (`scopes`, `scope_items`, `view_entries`, `shortcut_targets`), per-Shared-Drive `changes.list(driveId=...)` feeds under `/Shared drives/<Drive>/`, query-backed `/Shared with me/` view for direct non-member shares and inaccessible parents.
+  - Cycle-safe shortcut resolution exposed as relative POSIX symlinks (`readlink`), local capability enforcement, cross-scope `EXDEV`, and revocation-during-edit conflict rescue into `My Drive`.
+
+### Verification status
+- **Verified automatically (unit + 44-seed simulator + real Linux FUSE3 over `FakeDrive`):**
+  - 12-seed read/pin simulator, 16-seed bidirectional write simulator, and 16-seed virtual-clock open-handle simulator (verifying Section 9 invariants 1–9 including slow saves > 3 s and zero torn uploads).
+  - Real Linux FUSE3 e2e tests (`fuse_readonly`, `fuse_writable` with live `/usr/bin/vim` + non-blocking write-open + `mtime`, `fuse_shared_namespace` with symlinks & real POSIX `EXDEV`).
+  - Replay of all 4 scripted traces in `tests/traces/` (`vim`, Python atomic rename, Python in-place truncate).
+- **Verified live against a real Google Drive account:**
+  - Phase 0 smoke & concurrency probes (no CAS confirmed, `generateIds` honored, interleaved revision detection confirmed) and a 78k-item read-only crawl + FUSE3 mount.
+- **Not yet verified on a real desktop / real writable Drive account:**
+  - Real GUI desktop traces from VS Code, LibreOffice, Nautilus, and Dolphin (LibreOffice is currently covered by synthetic trace tests only).
+  - Multi-day live soak test of the writable mount against a throwaway Drive folder / test account.
 
 Next, in order:
 
-1. Phase 5: `oxdrive-ui` GPUI app (Linux & macOS) + macOS mount backend.
+1. Record real desktop traces (VS Code, LibreOffice, Nautilus/Dolphin) & soak-test writable mount on a throwaway Drive folder.
+2. Phase 5: `oxdrive-ui` GPUI app (Linux & macOS) + macOS mount backend.
 
 Do not start a later phase's work early. In particular: no shared-drive tables or macOS platform code before their phase.
 
