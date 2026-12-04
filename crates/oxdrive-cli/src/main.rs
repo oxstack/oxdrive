@@ -1,7 +1,11 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oxdrive_core::auth::{DEFAULT_ACCOUNT_KEY, HybridTokenStore, OAuthClient, TokenStore};
+use oxdrive_core::db::ReplicaDb;
+use oxdrive_core::drive::DriveClient;
+use oxdrive_core::probe::{run_concurrency_probe, run_smoke_probe};
 use oxdrive_core::{AppPaths, Config, OAuthClientConfig};
+use oxdrive_ipc::IPC_PROTOCOL_VERSION;
 
 #[derive(Debug, Parser)]
 #[command(name = "oxdrive", version, about = "Dropbox-style hybrid Google Drive client")]
@@ -18,6 +22,16 @@ enum Command {
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
+    },
+    /// Phase 0 contract probes against Google Drive v3.
+    Probe {
+        #[command(subcommand)]
+        command: ProbeCommand,
+    },
+    /// Inspect local SQLite replica state.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
     },
 }
 
@@ -50,6 +64,30 @@ enum AuthCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ProbeCommand {
+    /// Verify Drive v3 auth, Changes tokens, Shared Drives, Shared with me, and local SQLite indexing.
+    Smoke {
+        #[arg(long, default_value = DEFAULT_ACCOUNT_KEY)]
+        account: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Test pre-generated Drive IDs and If-Match concurrency behavior on resumable uploads.
+    Concurrency {
+        #[arg(long, default_value = DEFAULT_ACCOUNT_KEY)]
+        account: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DbCommand {
+    /// Show row counts and latest change sequence from the local replica DB.
+    Stats,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -64,13 +102,16 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Paths => {
-            println!("config:  {}", paths.config_file().display());
-            println!("db:      {}", paths.db_file().display());
-            println!("blobs:   {}", paths.blobs_dir().display());
-            println!("staging: {}", paths.staging_dir().display());
-            println!("socket:  {}", paths.ipc_socket().display());
+            println!("ipc_proto: v{IPC_PROTOCOL_VERSION}");
+            println!("config:    {}", paths.config_file().display());
+            println!("db:        {}", paths.db_file().display());
+            println!("blobs:     {}", paths.blobs_dir().display());
+            println!("staging:   {}", paths.staging_dir().display());
+            println!("socket:    {}", paths.ipc_socket().display());
         }
         Command::Auth { command } => handle_auth(command, &paths).await?,
+        Command::Probe { command } => handle_probe(command, &paths).await?,
+        Command::Db { command } => handle_db(command, &paths)?,
     }
     Ok(())
 }
@@ -136,6 +177,73 @@ async fn handle_auth(command: AuthCommand, paths: &AppPaths) -> Result<()> {
         AuthCommand::Logout { account } => {
             store.delete(&account)?;
             println!("Cleared stored credentials for account '{account}'.");
+        }
+    }
+    Ok(())
+}
+
+async fn authenticated_drive_client(paths: &AppPaths, account: &str) -> Result<DriveClient> {
+    let cfg = Config::load_or_default(&paths.config_file())?;
+    let oauth_cfg = cfg.resolve_oauth()?;
+    let oauth = OAuthClient::new(oauth_cfg);
+    let store = HybridTokenStore::new(paths.data_dir.clone());
+    let token = oauth.valid_token(&store, account).await?;
+    Ok(DriveClient::new(token.access_token))
+}
+
+async fn handle_probe(command: ProbeCommand, paths: &AppPaths) -> Result<()> {
+    paths.ensure_dirs()?;
+    match command {
+        ProbeCommand::Smoke { account, json } => {
+            let client = authenticated_drive_client(paths, &account).await?;
+            let mut db = ReplicaDb::open(&paths.db_file())?;
+            let report = run_smoke_probe(&client, &mut db, &account).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("account:            {}", report.account_email);
+                println!("start_page_token:   {}", report.user_start_page_token);
+                println!("shared_drives:      {}", report.shared_drives_discovered);
+                println!("my_drive_sample:    {}", report.my_drive_sample_count);
+                println!("shared_with_me:     {}", report.shared_with_me_sample_count);
+                println!(
+                    "replica_db:         {} scopes, {} items, change_seq={}",
+                    report.db_scopes, report.db_items, report.db_latest_change_seq
+                );
+            }
+        }
+        ProbeCommand::Concurrency { account, json } => {
+            let client = authenticated_drive_client(paths, &account).await?;
+            let report = run_concurrency_probe(&client).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("pregenerated_id:    {} (honored={})", report.pregenerated_id, report.pregenerated_id_honored);
+                println!("initial_etag:       {:?} (v={:?})", report.initial_etag, report.initial_version);
+                println!("concurrent_etag:    {:?} (v={:?})", report.concurrent_etag, report.concurrent_version);
+                println!("stale_commit_412:   {}", report.stale_commit_rejected_412);
+                println!("server_enforced_cas:{}", report.server_enforced_cas);
+                println!("cleaned_up:         {}", report.cleaned_up);
+                println!("recommendation:     {}", report.recommendation);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_db(command: DbCommand, paths: &AppPaths) -> Result<()> {
+    paths.ensure_dirs()?;
+    match command {
+        DbCommand::Stats => {
+            let db = ReplicaDb::open(&paths.db_file())?;
+            let stats = db.stats()?;
+            println!("db_path:            {}", paths.db_file().display());
+            println!("accounts:           {}", stats.accounts);
+            println!("scopes:             {}", stats.scopes);
+            println!("items:              {}", stats.items);
+            println!("blobs:              {}", stats.blobs);
+            println!("pending_operations: {}", stats.pending_operations);
+            println!("latest_change_seq:  {}", stats.latest_change_seq);
         }
     }
     Ok(())

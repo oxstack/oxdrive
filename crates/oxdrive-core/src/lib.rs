@@ -5,6 +5,7 @@ pub mod db;
 pub mod drive;
 pub mod error;
 pub mod model;
+pub mod probe;
 pub mod protocol;
 
 pub use config::{AppPaths, Config, OAuthClientConfig};

@@ -240,7 +240,7 @@ pub struct UpdateFileMetadata {
 
 #[derive(Debug, Clone)]
 pub enum UploadOutcome {
-    Committed(FileWithEtag),
+    Committed(Box<FileWithEtag>),
     PreconditionFailed { status: u16, body: String },
 }
 
@@ -528,7 +528,7 @@ impl DriveClient {
             return Ok(UploadOutcome::PreconditionFailed { status, body });
         }
         let committed = parse_file_with_etag(resp).await?;
-        Ok(UploadOutcome::Committed(committed))
+        Ok(UploadOutcome::Committed(Box::new(committed)))
     }
 
     /// Convenience helper: create a file in Drive using the 2-step resumable upload protocol.
@@ -545,7 +545,7 @@ impl DriveClient {
             .commit_resumable_upload(&session, content_type, payload, None)
             .await?
         {
-            UploadOutcome::Committed(file) => Ok(file),
+            UploadOutcome::Committed(file) => Ok(*file),
             UploadOutcome::PreconditionFailed { status, body } => Err(CoreError::DriveApi {
                 status,
                 message: body,
