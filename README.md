@@ -11,13 +11,15 @@
 - **Safe Local-First Sync:** Settle-window upload coalescing, resumable streaming uploads, revision-based conflict detection (creates non-destructive conflict copies), and strict OS keyring credential storage (no plaintext token fallback).
 - **Native GPUI Desktop App (`oxdrive-ui`):** Calm 2-pane workbench (auto-collapses to a compact quick deck on narrow windows) with live Omarchy theme syncing, Waybar/Omarchy bar JSON status (`oxdrive status --bar`), and built-in SHA-256 verified auto-updates (`oxdrive update`).
 
-## Quickstart (Linux)
+## Quickstart (Linux x86_64 & ARM64)
 
-Requires Rust, `libfuse3`, `sqlite3`, and a running OS keyring daemon (`gnome-keyring` / Secret Service).
+Install prebuilt, SHA-256 verified release binaries (`oxdrive`, `oxdrive-daemon`, `oxdrive-ui`) and the desktop launcher in one command:
 
-```bash
-./install.sh
+```sh
+curl -fsSL https://raw.githubusercontent.com/oxstack/oxdrive/main/install.sh | sh
 ```
+
+Requires `fuse3` (`libfuse3`) and a running OS keyring daemon (`gnome-keyring` / Secret Service). Pass `--enable-service` to also install and start the `systemd --user` background daemon (`... | sh -s -- --enable-service`), or run `./install.sh --from-source` inside a git checkout to compile locally with Rust.
 
 Sign in with Google (official release binaries ship with OXDrive's built-in Early Alpha OAuth app; during Alpha, click **Advanced → Go to OXDrive** on Google's unverified-app screen, or configure your own Desktop client ID with `oxdrive auth configure`):
 
